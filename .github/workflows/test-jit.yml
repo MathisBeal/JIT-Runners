@@ -1,0 +1,13 @@
+name: Test JIT Ephemeral Runner
+on: [workflow_dispatch]
+
+jobs:
+  test-isolation:
+    runs-on: [self-hosted, linux, jit]
+    steps:
+      - name: Vérifier l'isolation et le système
+        run: |
+          echo "Machine hôte du conteneur : $(hostname)"
+          echo "Utilisateur : $(whoami)"
+          echo "Test écriture éphémère" > /tmp/secret-test.txt
+          ls -la /tmp/secret-test.txt
