@@ -31,9 +31,10 @@ Endpoints HTTP :
 
 ## Prérequis
 
-- Docker accessible par l'utilisateur du service ;
-- une GitHub App avec la permission **Administration : read & write** sur les dépôts,
-  abonnée à l'événement **Workflow job**, et installée sur les dépôts concernés.
+- un serveur Linux x86_64 avec systemd (glibc ≥ 2.35 : Debian 12+, Ubuntu 22.04+, RHEL 10+…) ;
+- [Docker Engine](https://docs.docker.com/engine/install/) ;
+- une URL HTTPS publique joignable par GitHub (reverse proxy vers `127.0.0.1:8000`) ;
+- une GitHub App (voir ci-dessous).
 
 ## Configuration
 
@@ -71,6 +72,8 @@ Les logs sont écrits à la fois :
 Les logs propres aux conteneurs Docker sont gérés par le démon Docker
 (voir [`deploy/docker-daemon.json`](deploy/docker-daemon.json) pour limiter leur taille).
 
+La commande `verify` n'écrit ses logs que dans la console.
+
 ## Utilisation
 
 ```sh
@@ -83,24 +86,105 @@ gh-jit-orchestrator serve
 
 Exemple de workflow ciblant ces runners : [`.github/workflows/test-jit.yml`](.github/workflows/test-jit.yml).
 
-## Déploiement (systemd)
+## Mise en place
+
+### 1. Créer la GitHub App
+
+Dans *Settings → Developer settings → GitHub Apps → New GitHub App* (de votre compte ou de l'organisation) :
+
+1. **Webhook URL** : `https://<votre-domaine>/webhook`.
+2. **Webhook secret** : générez une valeur aléatoire (`openssl rand -hex 32`) et notez-la.
+3. **Repository permissions** : *Administration* → **Read and write** (création des runners JIT).
+4. **Subscribe to events** : cochez **Workflow job**.
+5. Créez l'App, puis notez l'**App ID** et générez une **clé privée** (fichier `.pem`).
+6. *Install App* sur les dépôts concernés. L'**Installation ID** est le nombre à la fin de l'URL
+   de la page d'installation (`https://github.com/settings/installations/<ID>`).
+
+### 2. Installer sur le serveur
+
+Téléchargez la dernière archive depuis la page
+[Releases](https://github.com/MathisBeal/JIT-Runners/releases/latest), puis :
 
 ```sh
-cargo build --release
-sudo useradd --system --home /opt/github-orchestrator github-orchestrator
-sudo install -d -o github-orchestrator -g github-orchestrator /opt/github-orchestrator
-sudo install -m 755 target/release/gh-jit-orchestrator /opt/github-orchestrator/
-sudo install -m 600 -o github-orchestrator .env /opt/github-orchestrator/.env
-sudo install -m 600 -o github-orchestrator private-key.pem /opt/github-orchestrator/
-sudo install -m 644 deploy/gh-jit-orchestrator.service /etc/systemd/system/
-sudo -u github-orchestrator sh -c 'cd /opt/github-orchestrator && set -a && . ./.env && ./gh-jit-orchestrator verify'
-sudo systemctl daemon-reload
+VERSION=v0.2.0   # à adapter
+NAME=gh-jit-orchestrator-${VERSION}-x86_64-linux
+curl -fLO "https://github.com/MathisBeal/JIT-Runners/releases/download/${VERSION}/${NAME}.tar.gz"
+curl -fLO "https://github.com/MathisBeal/JIT-Runners/releases/download/${VERSION}/${NAME}.tar.gz.sha256"
+sha256sum -c "${NAME}.tar.gz.sha256"
+tar -xzf "${NAME}.tar.gz"
+sudo "./${NAME}/install.sh"
+```
+
+L'archive contient :
+
+| Fichier | Rôle |
+|---|---|
+| `gh-jit-orchestrator` | Le binaire |
+| `install.sh` | Script d'installation / de mise à jour |
+| `gh-jit-orchestrator.service` | Unité systemd |
+| `docker-daemon.json` | Rotation des logs des conteneurs Docker |
+| `env.example` | Modèle de configuration |
+| `README.md`, `CHANGELOG.md` | Documentation |
+
+Le script `install.sh` :
+
+- crée l'utilisateur système `github-orchestrator` et l'ajoute au groupe `docker` ;
+- installe le binaire dans `/opt/github-orchestrator` ;
+- crée `/opt/github-orchestrator/.env` depuis le modèle **s'il n'existe pas** ;
+- installe et recharge l'unité systemd `gh-jit-orchestrator` ;
+- installe `/etc/docker/daemon.json` **s'il n'existe pas** (sinon, à fusionner à la main) ;
+- redémarre le service s'il tournait déjà (mise à jour).
+
+### 3. Configurer et démarrer
+
+```sh
+sudo nano /opt/github-orchestrator/.env      # WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID
+sudo install -o github-orchestrator -g github-orchestrator -m 600 \
+    private-key.pem /opt/github-orchestrator/private-key.pem
+
+cd /opt/github-orchestrator && sudo -u github-orchestrator ./gh-jit-orchestrator verify
 sudo systemctl enable --now gh-jit-orchestrator
 ```
 
-Sous systemd, les fichiers de logs sont écrits dans `/var/log/gh-jit-orchestrator`.
+### 4. Exposer le webhook
 
-Le serveur écoute en local : exposez `/webhook` via un reverse proxy HTTPS (nginx, Caddy…).
+Le serveur n'écoute qu'en local. Exemple avec [Caddy](https://caddyserver.com/) (HTTPS automatique) :
+
+```caddyfile
+runners.example.com {
+    reverse_proxy /webhook 127.0.0.1:8000
+}
+```
+
+Dans la GitHub App, l'onglet *Advanced → Recent Deliveries* permet de vérifier la réception
+(le `ping` initial doit répondre `200`).
+
+### 5. Tester
+
+Lancez manuellement le workflow [`test-jit.yml`](.github/workflows/test-jit.yml) depuis l'onglet *Actions*,
+et suivez les logs :
+
+```sh
+journalctl -u gh-jit-orchestrator -f
+# ou : tail -f /var/log/gh-jit-orchestrator/*.log
+```
+
+### Mise à jour
+
+Téléchargez la nouvelle archive et relancez `sudo ./install.sh` : le binaire et l'unité systemd
+sont remplacés, `.env` et la clé privée sont conservés, et le service est redémarré.
+Les runners en cours d'exécution ne sont pas interrompus : ils sont repris au redémarrage.
+
+Pensez à consulter le [CHANGELOG](CHANGELOG.md) et `env.example` pour les nouvelles options.
+
+### Désinstallation
+
+```sh
+sudo systemctl disable --now gh-jit-orchestrator
+sudo rm /etc/systemd/system/gh-jit-orchestrator.service && sudo systemctl daemon-reload
+sudo rm -rf /opt/github-orchestrator /var/log/gh-jit-orchestrator
+sudo userdel github-orchestrator
+```
 
 ## Développement
 
@@ -108,4 +192,31 @@ Le serveur écoute en local : exposez `/webhook` via un reverse proxy HTTPS (ngi
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo run -- serve   # lit la configuration dans ./.env
 ```
+
+### Commits et releases
+
+Les releases sont entièrement automatisées par [release-please](https://github.com/googleapis/release-please)
+([`.github/workflows/release.yml`](.github/workflows/release.yml)) :
+
+1. Les commits arrivant sur `main` doivent suivre [Conventional Commits](https://www.conventionalcommits.org/fr/) :
+   - `fix: …` → version corrective (`0.2.0` → `0.2.1`) ;
+   - `feat: …` → nouvelle version mineure (`0.2.0` → `0.3.0`) ;
+   - `feat!: …` ou un pied de commit `BREAKING CHANGE:` → changement incompatible
+     (version mineure tant que le projet est en `0.x`, majeure ensuite) ;
+   - `docs:`, `refactor:`, `perf:`, `deps:` apparaissent dans le changelog ;
+     `chore:`, `ci:`, `test:`, `style:`, `build:` n'y apparaissent pas.
+   En cas de *squash merge*, c'est le titre de la PR qui compte.
+2. release-please maintient une PR « chore(main): release x.y.z » qui met à jour
+   [`CHANGELOG.md`](CHANGELOG.md), la version de `Cargo.toml` et `Cargo.lock`.
+3. Au merge de cette PR, il crée le tag `vx.y.z` et la release GitHub ; le workflow compile alors
+   le binaire et y attache l'archive `.tar.gz` et sa somme SHA-256.
+
+Configuration du dépôt GitHub requise :
+
+- *Settings → Actions → General → Workflow permissions* : cocher
+  **Allow GitHub Actions to create and approve pull requests**.
+- Optionnel : les PR créées avec le `GITHUB_TOKEN` ne déclenchent pas la CI. Pour que la CI tourne
+  sur la PR de release, ajoutez un secret `RELEASE_PLEASE_TOKEN` (PAT *fine-grained* avec les
+  permissions *Contents* et *Pull requests* en écriture sur ce dépôt).

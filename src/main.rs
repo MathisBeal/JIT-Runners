@@ -40,7 +40,9 @@ async fn main() -> ExitCode {
     let dotenv = dotenvy::dotenv();
     let cli = Cli::parse();
 
-    let _log_guard = match logging::init(&cli.log) {
+    // `verify` est un diagnostic ponctuel : inutile (et parfois impossible) d'écrire sur disque.
+    let to_file = matches!(cli.command, Command::Serve(_));
+    let _log_guard = match logging::init(&cli.log, to_file) {
         Ok(guard) => guard,
         Err(e) => {
             eprintln!("Erreur d'initialisation des logs : {e:#}");

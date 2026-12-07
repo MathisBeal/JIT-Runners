@@ -12,21 +12,26 @@ axum = "0.8.9"
 bollard = "0.22.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 dotenvy = "0.15.7"
-futures-util = "0.3"
-hex = "0.4"
+futures-util = "0.3.34"
+hex = "0.4.3"
 hmac = "0.13.0"
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "json",
+    "rustls",
+] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
-tokio = { version = "1.43", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
-tracing = "0.1"
+tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
