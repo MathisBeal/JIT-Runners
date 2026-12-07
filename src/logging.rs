@@ -144,7 +144,11 @@ mod tests {
     #[test]
     fn purges_only_expired_application_logs() {
         let dir = tempfile::tempdir().unwrap();
-        let today = touch(dir.path(), "gh-jit-orchestrator.2026-12-07.log", Duration::ZERO);
+        let today = touch(
+            dir.path(),
+            "gh-jit-orchestrator.2026-12-07.log",
+            Duration::ZERO,
+        );
         let recent = touch(dir.path(), "gh-jit-orchestrator.2026-12-01.log", 6 * DAY);
         let expired = touch(dir.path(), "gh-jit-orchestrator.2026-11-30.log", 8 * DAY);
         let foreign = touch(dir.path(), "other.2026-11-01.log", 30 * DAY);
@@ -162,7 +166,11 @@ mod tests {
             touch(dir.path(), "gh-jit-orchestrator.2026-11-10.log", 27 * DAY),
             touch(dir.path(), "gh-jit-orchestrator.2026-11-15.log", 22 * DAY),
         ];
-        let current = touch(dir.path(), "gh-jit-orchestrator.2026-12-07.log", Duration::ZERO);
+        let current = touch(
+            dir.path(),
+            "gh-jit-orchestrator.2026-12-07.log",
+            Duration::ZERO,
+        );
 
         assert_eq!(purge_old_logs(dir.path(), retention(7)).unwrap(), 2);
         assert!(old.iter().all(|p| !p.exists()));

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::debug;
 
-use crate::config::AppConfig;
+use crate::{
+    config::AppConfig,
+    runner::{JitConfig, JitConfigError, RunnerRegistry},
+};
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,18 +49,6 @@ struct JitConfigRequest<'a> {
     runner_group_id: u64,
     labels: &'a [String],
     work_folder: &'a str,
-}
-
-pub struct JitConfig {
-    pub runner_id: u64,
-    pub encoded_jit_config: String,
-}
-
-#[derive(Debug)]
-pub enum JitConfigError {
-    /// Un runner portant ce nom existe déjà (ex: webhook redélivré).
-    AlreadyExists,
-    Other(anyhow::Error),
 }
 
 struct CachedToken {
@@ -135,8 +126,10 @@ impl GitHubClient {
         });
         Ok(res.token)
     }
+}
 
-    pub async fn generate_jit_config(
+impl RunnerRegistry for GitHubClient {
+    async fn generate_jit_config(
         &self,
         repo: &str,
         runner_name: &str,
@@ -184,7 +177,7 @@ impl GitHubClient {
     }
 
     /// Supprime l'enregistrement d'un runner (utilisé quand son conteneur n'a pas pu tourner).
-    pub async fn delete_runner(&self, repo: &str, runner_id: u64) -> Result<()> {
+    async fn delete_runner(&self, repo: &str, runner_id: u64) -> Result<()> {
         let token = self.installation_token().await?;
         let url = format!("{}/repos/{repo}/actions/runners/{runner_id}", self.api_url);
         send(authed(self.http.delete(url), &token))

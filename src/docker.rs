@@ -144,7 +144,9 @@ impl ContainerRuntime for DockerRuntime {
         match self.docker.remove_container(name, Some(options)).await {
             Ok(()) => Ok(true),
             Err(e) if is_not_found(&e) => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("Impossible de supprimer le conteneur {name}")),
+            Err(e) => {
+                Err(e).with_context(|| format!("Impossible de supprimer le conteneur {name}"))
+            }
         }
     }
 }

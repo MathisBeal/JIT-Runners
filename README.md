@@ -192,8 +192,18 @@ sudo userdel github-orchestrator
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+./deploy/test-install.sh   # teste le remplacement atomique du binaire par install.sh
 cargo run -- serve   # lit la configuration dans ./.env
 ```
+
+### Branches
+
+- `develop` : branche d'intégration. Les branches de travail (`feat/…`, `fix/…`) y sont fusionnées
+  par PR, de préférence en *squash merge* avec un titre de PR au format Conventional Commits.
+- `main` : branche de release. Elle ne reçoit que des PR `develop` → `main` (en *merge commit*,
+  pas en squash, pour que release-please voie chaque commit) et les PR de release.
+- Après chaque release, réintégrez `main` dans `develop` (`git switch develop && git merge main`)
+  pour récupérer le commit de version et le changelog.
 
 ### Commits et releases
 
@@ -215,8 +225,8 @@ Les releases sont entièrement automatisées par [release-please](https://github
 
 Configuration du dépôt GitHub requise :
 
-- *Settings → Actions → General → Workflow permissions* : cocher
-  **Allow GitHub Actions to create and approve pull requests**.
+- *Settings → Actions → General → Workflow permissions* : choisir **Read and write permissions**
+  et cocher **Allow GitHub Actions to create and approve pull requests**.
 - Optionnel : les PR créées avec le `GITHUB_TOKEN` ne déclenchent pas la CI. Pour que la CI tourne
   sur la PR de release, ajoutez un secret `RELEASE_PLEASE_TOKEN` (PAT *fine-grained* avec les
   permissions *Contents* et *Pull requests* en écriture sur ce dépôt).

@@ -7,6 +7,7 @@ use tracing::info;
 
 use crate::{
     config::AppConfig,
+    docker::DockerRuntime,
     github::GitHubClient,
     runner::RunnerManager,
     webhook::{self, AppState},
@@ -22,9 +23,14 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         .context("Le démon Docker ne répond pas")?;
 
     let github = GitHubClient::new(&cfg)?;
-    let runners = Arc::new(RunnerManager::new(docker, github, cfg.runner.clone()));
+    let runners = Arc::new(RunnerManager::new(
+        DockerRuntime::new(docker),
+        github,
+        cfg.runner.clone(),
+    ));
     runners.ensure_image().await?;
-    runners.recover_containers().await?;
+    // Les tâches de supervision repartent en arrière-plan ; leurs handles ne sont pas nécessaires.
+    drop(runners.recover_containers().await?);
 
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     tokio::spawn(Arc::clone(&runners).dispatch(jobs_rx));

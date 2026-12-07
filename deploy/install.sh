@@ -12,67 +12,79 @@ info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==> Attention :\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m==> Erreur :\033[0m %s\n' "$*" >&2; exit 1; }
 
-cd "$(dirname "$(readlink -f "$0")")"
+# Copie dans un fichier temporaire du même dossier puis renommage atomique :
+# écrire directement sur le binaire du service en cours échouerait (« Text file busy »)
+# et un arrêt en pleine copie laisserait un binaire tronqué.
+replace_binary() {
+    local src=$1 dest=$2 tmp
+    tmp="$(dirname "$dest")/.$(basename "$dest").new"
+    install -m 755 "$src" "$tmp"
+    if [[ $EUID -eq 0 ]]; then chown root:root "$tmp"; fi
+    mv -f "$tmp" "$dest"
+}
 
-[[ $EUID -eq 0 ]] || die "ce script doit être lancé en root (sudo ./install.sh)"
-command -v systemctl >/dev/null || die "systemd est requis"
-command -v docker >/dev/null || die "Docker est requis : https://docs.docker.com/engine/install/"
-getent group docker >/dev/null || die "le groupe 'docker' est introuvable"
-for f in "$SERVICE" "$SERVICE.service" docker-daemon.json env.example; do
-    [[ -f $f ]] || die "fichier '$f' manquant, lancez le script depuis l'archive extraite"
-done
+main() {
+    cd "$(dirname "$(readlink -f "$0")")"
 
-if ! id "$SERVICE_USER" >/dev/null 2>&1; then
-    info "Création de l'utilisateur système $SERVICE_USER"
-    useradd --system --user-group --home-dir "$PREFIX" --no-create-home \
-        --shell /usr/sbin/nologin "$SERVICE_USER"
-fi
-# Accès au socket Docker (nécessaire aussi pour `verify` lancé via sudo -u).
-usermod -aG docker "$SERVICE_USER"
+    [[ $EUID -eq 0 ]] || die "ce script doit être lancé en root (sudo ./install.sh)"
+    command -v systemctl >/dev/null || die "systemd est requis"
+    command -v docker >/dev/null || die "Docker est requis : https://docs.docker.com/engine/install/"
+    getent group docker >/dev/null || die "le groupe 'docker' est introuvable"
+    for f in "$SERVICE" "$SERVICE.service" docker-daemon.json env.example; do
+        [[ -f $f ]] || die "fichier '$f' manquant, lancez le script depuis l'archive extraite"
+    done
 
-was_active=false
-systemctl is-active --quiet "$SERVICE" && was_active=true
+    if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+        info "Création de l'utilisateur système $SERVICE_USER"
+        useradd --system --user-group --home-dir "$PREFIX" --no-create-home \
+            --shell /usr/sbin/nologin "$SERVICE_USER"
+    fi
+    # Accès au socket Docker (nécessaire aussi pour `verify` lancé via sudo -u).
+    usermod -aG docker "$SERVICE_USER"
 
-info "Installation du binaire dans $PREFIX"
-install -d -o root -g root -m 755 "$PREFIX"
-install -o root -g root -m 755 "$SERVICE" "$PREFIX/$SERVICE"
-install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$LOG_DIR"
+    was_active=false
+    systemctl is-active --quiet "$SERVICE" && was_active=true
 
-first_install=false
-if [[ ! -f $PREFIX/.env ]]; then
-    first_install=true
-    info "Création de $PREFIX/.env à partir du modèle"
-    install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 600 env.example "$PREFIX/.env"
-else
-    info "$PREFIX/.env existant conservé (voir env.example pour les nouvelles options)"
-fi
+    info "Installation du binaire dans $PREFIX"
+    install -d -o root -g root -m 755 "$PREFIX"
+    replace_binary "$SERVICE" "$PREFIX/$SERVICE"
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$LOG_DIR"
 
-info "Installation du service systemd"
-install -o root -g root -m 644 "$SERVICE.service" "/etc/systemd/system/$SERVICE.service"
-systemctl daemon-reload
+    first_install=false
+    if [[ ! -f $PREFIX/.env ]]; then
+        first_install=true
+        info "Création de $PREFIX/.env à partir du modèle"
+        install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 600 env.example "$PREFIX/.env"
+    else
+        info "$PREFIX/.env existant conservé (voir env.example pour les nouvelles options)"
+    fi
 
-if [[ ! -e /etc/docker/daemon.json ]]; then
-    info "Installation de /etc/docker/daemon.json (rotation des logs des conteneurs)"
-    install -o root -g root -m 644 docker-daemon.json /etc/docker/daemon.json
-    warn "redémarrez Docker pour l'appliquer : systemctl restart docker"
-elif ! cmp -s docker-daemon.json /etc/docker/daemon.json; then
-    warn "/etc/docker/daemon.json existe déjà et n'a pas été modifié ; fusionnez-y manuellement le contenu de docker-daemon.json si besoin"
-fi
+    info "Installation du service systemd"
+    install -o root -g root -m 644 "$SERVICE.service" "/etc/systemd/system/$SERVICE.service"
+    systemctl daemon-reload
 
-if $was_active; then
-    info "Redémarrage du service"
-    systemctl restart "$SERVICE"
-    info "Mise à jour terminée : $("$PREFIX/$SERVICE" --version)"
-    exit 0
-fi
+    if [[ ! -e /etc/docker/daemon.json ]]; then
+        info "Installation de /etc/docker/daemon.json (rotation des logs des conteneurs)"
+        install -o root -g root -m 644 docker-daemon.json /etc/docker/daemon.json
+        warn "redémarrez Docker pour l'appliquer : systemctl restart docker"
+    elif ! cmp -s docker-daemon.json /etc/docker/daemon.json; then
+        warn "/etc/docker/daemon.json existe déjà et n'a pas été modifié ; fusionnez-y manuellement le contenu de docker-daemon.json si besoin"
+    fi
 
-info "Installation terminée : $("$PREFIX/$SERVICE" --version)"
-echo
-echo "Étapes suivantes :"
-if $first_install; then
-    echo "  - Renseignez $PREFIX/.env (WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID)"
-fi
-cat <<EOF
+    if $was_active; then
+        info "Redémarrage du service"
+        systemctl restart "$SERVICE"
+        info "Mise à jour terminée : $("$PREFIX/$SERVICE" --version)"
+        return 0
+    fi
+
+    info "Installation terminée : $("$PREFIX/$SERVICE" --version)"
+    echo
+    echo "Étapes suivantes :"
+    if $first_install; then
+        echo "  - Renseignez $PREFIX/.env (WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID)"
+    fi
+    cat <<EOF
   - Copiez la clé privée de la GitHub App :
       install -o $SERVICE_USER -g $SERVICE_USER -m 600 private-key.pem $PREFIX/private-key.pem
   - Vérifiez la configuration :
@@ -80,3 +92,9 @@ cat <<EOF
   - Démarrez le service :
       systemctl enable --now $SERVICE
 EOF
+}
+
+# Permet de sourcer le script (tests) sans lancer l'installation.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
