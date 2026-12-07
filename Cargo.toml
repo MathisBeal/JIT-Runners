@@ -1,6 +1,6 @@
 [package]
 name = "gh-jit-orchestrator"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Orchestrateur de runners GitHub Actions éphémères (JIT) dans des conteneurs Docker"
 repository = "https://github.com/MathisBeal/JIT-Runners"
