@@ -1,0 +1,263 @@
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
+use sha2::Sha256;
+use tokio::sync::mpsc;
+use tower_http::trace::TraceLayer;
+use tracing::{debug, error, info, warn};
+
+use crate::{config::Secret, runner::QueuedJob};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub struct AppState {
+    pub webhook_secret: Secret,
+    pub job_label: String,
+    pub jobs: mpsc::UnboundedSender<QueuedJob>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/webhook", post(webhook))
+        .route("/healthz", get(|| async { "ok" }))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SignatureError {
+    Missing,
+    Malformed,
+    Mismatch,
+}
+
+impl SignatureError {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing_signature",
+            Self::Malformed => "malformed_signature",
+            Self::Mismatch => "invalid_signature",
+        }
+    }
+}
+
+/// Vérifie l'en-tête `X-Hub-Signature-256` (HMAC SHA-256 du corps, comparaison en temps constant).
+fn verify_signature(
+    secret: &[u8],
+    header: Option<&str>,
+    body: &[u8],
+) -> Result<(), SignatureError> {
+    let hex_sig = header
+        .and_then(|h| h.strip_prefix("sha256="))
+        .ok_or(SignatureError::Missing)?;
+    let signature = hex::decode(hex_sig).map_err(|_| SignatureError::Malformed)?;
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| SignatureError::Mismatch)?;
+    mac.update(body);
+    mac.verify_slice(&signature)
+        .map_err(|_| SignatureError::Mismatch)
+}
+
+#[derive(Deserialize)]
+struct WorkflowJobEvent {
+    action: String,
+    workflow_job: WorkflowJob,
+    repository: Repository,
+}
+
+#[derive(Deserialize)]
+struct WorkflowJob {
+    id: u64,
+    labels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    full_name: String,
+}
+
+impl WorkflowJobEvent {
+    fn into_queued_job(self, job_label: &str) -> Option<QueuedJob> {
+        (self.action == "queued" && self.workflow_job.labels.iter().any(|l| l == job_label))
+            .then_some(QueuedJob {
+                repo: self.repository.full_name,
+                job_id: self.workflow_job.id,
+            })
+    }
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+async fn webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, &'static str) {
+    let delivery = header(&headers, "x-github-delivery").unwrap_or("-");
+
+    if let Err(e) = verify_signature(
+        state.webhook_secret.expose().as_bytes(),
+        header(&headers, "x-hub-signature-256"),
+        &body,
+    ) {
+        warn!(delivery, reason = e.as_str(), "Webhook rejeté");
+        return (StatusCode::UNAUTHORIZED, e.as_str());
+    }
+
+    match header(&headers, "x-github-event") {
+        Some("ping") => return (StatusCode::OK, "pong"),
+        Some("workflow_job") => {}
+        event => {
+            debug!(delivery, event, "Événement ignoré");
+            return (StatusCode::ACCEPTED, "ignored_event");
+        }
+    }
+
+    let event: WorkflowJobEvent = match serde_json::from_slice(&body) {
+        Ok(event) => event,
+        Err(e) => {
+            warn!(delivery, "Payload workflow_job invalide : {e}");
+            return (StatusCode::BAD_REQUEST, "invalid_payload");
+        }
+    };
+
+    let Some(job) = event.into_queued_job(&state.job_label) else {
+        return (StatusCode::ACCEPTED, "ignored_job");
+    };
+
+    info!(delivery, job_id = job.job_id, repo = %job.repo, "Job reçu, mise en file d'attente");
+    if state.jobs.send(job).is_err() {
+        error!(delivery, "File des jobs fermée, job non traité");
+        return (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    }
+    (StatusCode::ACCEPTED, "accepted")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const SECRET: &str = "test-secret";
+
+    fn sign(body: &[u8]) -> String {
+        let mut mac = HmacSha256::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    fn app() -> (Router, mpsc::UnboundedReceiver<QueuedJob>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let state = AppState {
+            webhook_secret: SECRET.parse().unwrap(),
+            job_label: "jit".into(),
+            jobs: tx,
+        };
+        (router(Arc::new(state)), rx)
+    }
+
+    async fn post(app: Router, event: &str, body: &[u8], signature: Option<String>) -> StatusCode {
+        let mut req = Request::post("/webhook").header("x-github-event", event);
+        if let Some(sig) = signature {
+            req = req.header("x-hub-signature-256", sig);
+        }
+        let res = app
+            .oneshot(req.body(Body::from(body.to_vec())).unwrap())
+            .await
+            .unwrap();
+        res.status()
+    }
+
+    fn job_payload(action: &str, labels: &[&str]) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "action": action,
+            "workflow_job": { "id": 42, "labels": labels },
+            "repository": { "full_name": "octo/repo" }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn signature_verification() {
+        let body = b"payload";
+        let valid = sign(body);
+        assert_eq!(
+            verify_signature(SECRET.as_bytes(), Some(&valid), body),
+            Ok(())
+        );
+        assert_eq!(
+            verify_signature(SECRET.as_bytes(), Some(&valid), b"tampered"),
+            Err(SignatureError::Mismatch)
+        );
+        assert_eq!(
+            verify_signature(SECRET.as_bytes(), None, body),
+            Err(SignatureError::Missing)
+        );
+        assert_eq!(
+            verify_signature(SECRET.as_bytes(), Some("sha1=abcd"), body),
+            Err(SignatureError::Missing)
+        );
+        assert_eq!(
+            verify_signature(SECRET.as_bytes(), Some("sha256=zz"), body),
+            Err(SignatureError::Malformed)
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_jit_job_is_dispatched() {
+        let (app, mut rx) = app();
+        let body = job_payload("queued", &["self-hosted", "jit"]);
+        let status = post(app, "workflow_job", &body, Some(sign(&body))).await;
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            QueuedJob {
+                repo: "octo/repo".into(),
+                job_id: 42
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn non_matching_jobs_are_ignored() {
+        for body in [
+            job_payload("queued", &["ubuntu-latest"]),
+            job_payload("completed", &["jit"]),
+        ] {
+            let (app, mut rx) = app();
+            let status = post(app, "workflow_job", &body, Some(sign(&body))).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_signature_is_rejected() {
+        let (app, mut rx) = app();
+        let body = job_payload("queued", &["jit"]);
+        let status = post(app, "workflow_job", &body, Some(sign(b"other"))).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ping_returns_ok() {
+        let (app, _rx) = app();
+        let status = post(app, "ping", b"{}", Some(sign(b"{}"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
