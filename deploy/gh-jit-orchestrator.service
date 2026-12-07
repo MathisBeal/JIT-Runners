@@ -1,0 +1,39 @@
+[Unit]
+Description=GitHub Actions Ephemeral JIT Runner Orchestrator
+Documentation=https://github.com/MathisBeal/JIT-Runners
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=github-orchestrator
+Group=github-orchestrator
+# Accès au socket Docker
+SupplementaryGroups=docker
+WorkingDirectory=/opt/github-orchestrator
+EnvironmentFile=/opt/github-orchestrator/.env
+Environment=LOG_DIR=/var/log/gh-jit-orchestrator
+ExecStart=/opt/github-orchestrator/gh-jit-orchestrator serve
+Restart=always
+RestartSec=5
+# Laisse le temps de terminer les requêtes en cours ; les runners Docker continuent
+# de tourner et sont repris au prochain démarrage.
+TimeoutStopSec=30
+
+# Crée /var/log/gh-jit-orchestrator avec les bons droits
+LogsDirectory=gh-jit-orchestrator
+
+# Durcissement systemd
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
