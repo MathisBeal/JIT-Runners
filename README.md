@@ -19,7 +19,7 @@ Le nombre de runners simultanés est limité, les jobs excédentaires sont mis e
 | Sécurité webhook | Signature `X-Hub-Signature-256` vérifiée (HMAC SHA-256, temps constant) |
 | Token GitHub | Token d'installation mis en cache ~50 min |
 | Isolation | `cap_drop=ALL`, `no-new-privileges`, limite mémoire stricte (sans swap), `_work` en tmpfs |
-| Timeout | Conteneur détruit après `RUNNER_TIMEOUT_MINUTES`, runner désenregistré de GitHub |
+| Timeout | Conteneur détruit après `runners.timeout_minutes`, runner désenregistré de GitHub |
 | Échec de démarrage | Conteneur supprimé et enregistrement du runner nettoyé côté GitHub |
 | Redémarrage | Les conteneurs encore actifs sont repris, les conteneurs terminés sont supprimés |
 | Arrêt | Arrêt propre sur `SIGTERM` / `Ctrl+C` |
@@ -38,37 +38,36 @@ Endpoints HTTP :
 
 ## Configuration
 
-Toutes les options sont lisibles depuis l'environnement, un fichier `.env` dans le répertoire
-courant, ou en argument (`gh-jit-orchestrator serve --help`). Voir [`.env.example`](.env.example).
+Le service lit un fichier TOML : `config.toml` dans le répertoire courant par défaut, ou le chemin
+indiqué par `--config`. Voir [`config.example.toml`](config.example.toml). Il contient le secret du
+webhook : ne le commitez pas, et limitez l'accès au compte du service (`chmod 600`). La clé privée
+reste dans un fichier PEM séparé.
 
-| Variable | Défaut | Description |
+| Clé TOML | Défaut | Description |
 |---|---|---|
-| `WEBHOOK_SECRET` | *(obligatoire)* | Secret du webhook GitHub |
-| `GITHUB_APP_ID` | *(obligatoire)* | ID (ou Client ID) de la GitHub App |
-| `GITHUB_INSTALLATION_ID` | *(obligatoire)* | ID d'installation de la GitHub App |
-| `PRIVATE_KEY_PATH` | `/opt/github-orchestrator/private-key.pem` | Clé privée de la GitHub App |
-| `GITHUB_API_URL` | `https://api.github.com` | URL de l'API (GitHub Enterprise Server) |
-| `BIND_ADDR` | `127.0.0.1:8000` | Adresse d'écoute |
-| `MAX_CONCURRENT_RUNNERS` | `2` | Runners simultanés maximum |
-| `RUNNER_IMAGE` | `ghcr.io/actions/actions-runner:latest` | Image du runner (téléchargée au démarrage si absente) |
-| `JOB_LABEL` | `jit` | Label de job déclenchant un runner |
-| `RUNNER_IMAGES` | *(non défini)* | Profils `label=image` séparés par des virgules ; remplace `JOB_LABEL` et `RUNNER_IMAGE` pour la sélection |
-| `RUNNER_LABELS` | `self-hosted,linux,jit` | Labels des runners en mode image unique ; ignoré si `RUNNER_IMAGES` est défini |
-| `RUNNER_GROUP_ID` | `1` | Groupe de runners |
-| `RUNNER_MEMORY_MB` | `4096` | Limite mémoire d'un runner |
-| `RUNNER_WORK_TMPFS_SIZE` | `2G` | Taille du tmpfs de travail |
-| `RUNNER_TIMEOUT_MINUTES` | `360` | Durée de vie maximale d'un runner |
-| `LOG_DIR` | `logs` | Répertoire des fichiers de logs |
-| `LOG_RETENTION_DAYS` | `7` | Nombre de jours de logs conservés |
-| `LOG_LEVEL` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), ex. `info,tower_http=debug` |
+| `github.webhook_secret` | *(obligatoire)* | Secret du webhook GitHub |
+| `github.app_id` | *(obligatoire)* | ID ou Client ID de la GitHub App, chaîne de caractères |
+| `github.installation_id` | *(obligatoire)* | ID d'installation de la GitHub App |
+| `github.private_key_path` | `/opt/github-orchestrator/private-key.pem` | Chemin de la clé privée |
+| `github.api_url` | `https://api.github.com` | URL de l'API GitHub |
+| `server.bind_addr` | `127.0.0.1:8000` | Adresse d'écoute |
+| `runners.max_concurrent` | `2` | Runners simultanés maximum |
+| `runners.group_id` | `1` | Groupe de runners |
+| `runners.memory_mb` | `4096` | Limite mémoire par runner, en Mio |
+| `runners.work_tmpfs_size` | `2G` | Taille maximale du tmpfs de travail |
+| `runners.timeout_minutes` | `360` | Durée de vie maximale d'un runner |
+| `profiles.<label>.image` | *(au moins un profil obligatoire)* | Image Docker associée au label |
+| `logs.directory` | `logs` | Répertoire des fichiers de logs |
+| `logs.retention_days` | `7` | Nombre de jours de logs conservés |
+| `logs.level` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
 ## Logs
 
 Les logs sont écrits à la fois :
 
 - sur la sortie standard (donc dans `journalctl -u gh-jit-orchestrator` sous systemd) ;
-- dans `LOG_DIR/gh-jit-orchestrator.AAAA-MM-JJ.log`, avec une rotation quotidienne.
-  Seuls les `LOG_RETENTION_DAYS` fichiers les plus récents sont conservés.
+- dans `logs.directory/gh-jit-orchestrator.AAAA-MM-JJ.log`, avec une rotation quotidienne
+  et une rétention définie par `logs.retention_days`.
 
 Les logs propres aux conteneurs Docker sont gérés par le démon Docker
 (voir [`deploy/docker-daemon.json`](deploy/docker-daemon.json) pour limiter leur taille).
@@ -89,10 +88,14 @@ Exemple de workflow ciblant ces runners : [`.github/workflows/test-jit.yml`](.gi
 
 ### Plusieurs images de runner
 
-Le SI peut configurer une liste explicite de profils dans `.env` :
+Le SI définit les profils autorisés dans le TOML :
 
-```ini
-RUNNER_IMAGES=jit=ghcr.io/actions/actions-runner:latest,jit-rust=ghcr.io/example/runner-rust:stable,jit-node=ghcr.io/example/runner-node:stable
+```toml
+[profiles.jit]
+image = "ghcr.io/actions/actions-runner:latest"
+
+[profiles.jit-rust]
+image = "ghcr.io/example/runner-rust:stable"
 ```
 
 Le workflow choisit exactement un profil, par exemple `runs-on: [self-hosted, linux, jit-rust]`.
@@ -101,9 +104,6 @@ avertissement. Les labels sont comparés sans tenir compte de la casse. En mode 
 chaque runner est enregistré avec `self-hosted`, `linux` et le label du profil choisi.
 Les noms de profil `self-hosted` et `linux` sont réservés et refusés.
 
-Sans `RUNNER_IMAGES`, le comportement existant de `JOB_LABEL`, `RUNNER_IMAGE` et `RUNNER_LABELS`
-est conservé. En mode multi-images, `RUNNER_LABELS` est ignoré : les labels personnalisés qu'il
-contient ne sont pas attribués. Un job demandant un tel label ne pourra pas utiliser ces runners.
 Ne demandez pas seulement les labels communs (`self-hosted`, `linux`), car GitHub peut alors attribuer
 le job à n'importe quel runner compatible. Réservez aussi ces labels aux runners appropriés.
 
@@ -132,7 +132,7 @@ Téléchargez la dernière archive depuis la page
 [Releases](https://github.com/MathisBeal/JIT-Runners/releases/latest), puis :
 
 ```sh
-VERSION=v0.2.0   # à adapter
+VERSION=vX.Y.Z   # remplacer par une version publiée avec la configuration TOML
 NAME=gh-jit-orchestrator-${VERSION}-x86_64-linux
 curl -fLO "https://github.com/MathisBeal/JIT-Runners/releases/download/${VERSION}/${NAME}.tar.gz"
 curl -fLO "https://github.com/MathisBeal/JIT-Runners/releases/download/${VERSION}/${NAME}.tar.gz.sha256"
@@ -149,14 +149,14 @@ L'archive contient :
 | `install.sh` | Script d'installation / de mise à jour |
 | `gh-jit-orchestrator.service` | Unité systemd |
 | `docker-daemon.json` | Rotation des logs des conteneurs Docker |
-| `env.example` | Modèle de configuration |
+| `config.example.toml` | Modèle de configuration |
 | `README.md`, `CHANGELOG.md` | Documentation |
 
 Le script `install.sh` :
 
 - crée l'utilisateur système `github-orchestrator` et l'ajoute au groupe `docker` ;
 - installe le binaire dans `/opt/github-orchestrator` ;
-- crée `/opt/github-orchestrator/.env` depuis le modèle **s'il n'existe pas** ;
+- crée `/opt/github-orchestrator/config.toml` depuis le modèle **s'il n'existe pas** (mode 600) ;
 - installe et recharge l'unité systemd `gh-jit-orchestrator` ;
 - installe `/etc/docker/daemon.json` **s'il n'existe pas** (sinon, à fusionner à la main) ;
 - redémarre le service s'il tournait déjà (mise à jour).
@@ -164,7 +164,7 @@ Le script `install.sh` :
 ### 3. Configurer et démarrer
 
 ```sh
-sudo nano /opt/github-orchestrator/.env      # WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID
+sudo nano /opt/github-orchestrator/config.toml  # secret, App ID et Installation ID
 sudo install -o github-orchestrator -g github-orchestrator -m 600 \
     private-key.pem /opt/github-orchestrator/private-key.pem
 
@@ -198,10 +198,13 @@ journalctl -u gh-jit-orchestrator -f
 ### Mise à jour
 
 Téléchargez la nouvelle archive et relancez `sudo ./install.sh` : le binaire et l'unité systemd
-sont remplacés, `.env` et la clé privée sont conservés, et le service est redémarré.
+sont remplacés, `config.toml` et la clé privée sont conservés, et le service est redémarré.
 Les runners en cours d'exécution ne sont pas interrompus : ils sont repris au redémarrage.
 
-Pensez à consulter le [CHANGELOG](CHANGELOG.md) et `env.example` pour les nouvelles options.
+Pensez à consulter le [CHANGELOG](CHANGELOG.md) et `config.example.toml` pour les nouvelles options.
+
+L'unité systemd autorise l'écriture dans `/var/log/gh-jit-orchestrator`. Pour un autre répertoire
+de logs, adaptez les droits et la configuration de protection systemd du service.
 
 ### Désinstallation
 
@@ -219,7 +222,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ./deploy/test-install.sh   # teste le remplacement atomique du binaire par install.sh
-cargo run -- serve   # lit la configuration dans ./.env
+cargo run -- serve --config config.toml
 ```
 
 ### Branches

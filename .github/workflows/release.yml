@@ -42,7 +42,7 @@ jobs:
           mkdir -p "dist/${name}"
           cp target/release/gh-jit-orchestrator "dist/${name}/"
           cp deploy/install.sh deploy/gh-jit-orchestrator.service deploy/docker-daemon.json "dist/${name}/"
-          cp .env.example "dist/${name}/env.example"
+          cp config.example.toml "dist/${name}/"
           cp README.md CHANGELOG.md "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")

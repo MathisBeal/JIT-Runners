@@ -26,7 +26,7 @@ const PURGE_INTERVAL: Duration = Duration::from_hours(1);
 /// pour garantir l'écriture des derniers logs sur disque.
 pub fn init(cfg: &LogConfig, to_file: bool) -> Result<Option<WorkerGuard>> {
     let filter = EnvFilter::try_new(&cfg.log_level)
-        .with_context(|| format!("LOG_LEVEL invalide : {:?}", cfg.log_level))?;
+        .with_context(|| format!("logs.level invalide : {:?}", cfg.log_level))?;
     let console = fmt::layer().with_ansi(std::io::stdout().is_terminal());
 
     if !to_file {

@@ -410,17 +410,20 @@ mod tests {
         QueuedJob {
             repo: "octo/repo".into(),
             job_id,
-            profile: "jit=runner:test".parse().unwrap(),
+            profile: RunnerProfile {
+                label: "jit".into(),
+                image: "runner:test".into(),
+            },
         }
     }
 
     fn config(max_concurrent_runners: u32) -> RunnerConfig {
         RunnerConfig {
             max_concurrent_runners,
-            runner_image: "runner:test".into(),
-            runner_images: None,
-            job_label: "jit".into(),
-            runner_labels: vec!["self-hosted".into()],
+            runner_images: vec![RunnerProfile {
+                label: "jit".into(),
+                image: "runner:test".into(),
+            }],
             runner_group_id: 1,
             runner_memory_mb: 512,
             runner_work_tmpfs_size: "1G".into(),
@@ -619,11 +622,16 @@ mod tests {
         let runtime = Arc::new(MockRuntime::default());
         let registry = MockRegistry::with(vec![jit(1)]);
         let mut cfg = config(1);
-        cfg.runner_labels = vec!["gpu".into(), "jit".into(), "jit-rust".into()];
-        cfg.runner_images = Some(vec![
-            "jit=runner:default".parse().unwrap(),
-            "jit-rust=runner:rust".parse().unwrap(),
-        ]);
+        cfg.runner_images = vec![
+            RunnerProfile {
+                label: "jit".into(),
+                image: "runner:default".into(),
+            },
+            RunnerProfile {
+                label: "jit-rust".into(),
+                image: "runner:rust".into(),
+            },
+        ];
         let profiles = cfg.profiles().unwrap();
         let manager = Arc::new(RunnerManager::new(
             runtime.clone(),
@@ -638,7 +646,10 @@ mod tests {
         );
 
         let mut rust_job = job(1);
-        rust_job.profile = "jit-rust=runner:rust".parse().unwrap();
+        rust_job.profile = RunnerProfile {
+            label: "jit-rust".into(),
+            image: "runner:rust".into(),
+        };
         runtime.finish("gh-runner-1", 0);
         manager.run_job(rust_job).await;
         let specs = runtime.started.lock().unwrap();

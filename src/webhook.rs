@@ -181,6 +181,13 @@ mod tests {
 
     const SECRET: &str = "test-secret";
 
+    fn profile(label: &str, image: &str) -> RunnerProfile {
+        RunnerProfile {
+            label: label.into(),
+            image: image.into(),
+        }
+    }
+
     fn sign(body: &[u8]) -> String {
         let mut mac = HmacSha256::new_from_slice(SECRET.as_bytes()).unwrap();
         mac.update(body);
@@ -192,8 +199,8 @@ mod tests {
         let state = AppState {
             webhook_secret: SECRET.parse().unwrap(),
             profiles: vec![
-                "jit=runner:default".parse().unwrap(),
-                "jit-rust=runner:rust".parse().unwrap(),
+                profile("jit", "runner:default"),
+                profile("jit-rust", "runner:rust"),
             ],
             jobs: tx,
         };
@@ -259,7 +266,7 @@ mod tests {
             QueuedJob {
                 repo: "octo/repo".into(),
                 job_id: 42,
-                profile: "jit=runner:default".parse().unwrap(),
+                profile: profile("jit", "runner:default"),
             }
         );
     }
@@ -287,7 +294,7 @@ mod tests {
         );
         assert_eq!(
             rx.try_recv().unwrap().profile,
-            "jit-rust=runner:rust".parse().unwrap()
+            profile("jit-rust", "runner:rust")
         );
 
         let (app, mut rx) = app();

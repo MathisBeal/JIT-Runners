@@ -30,7 +30,7 @@ main() {
     command -v systemctl >/dev/null || die "systemd est requis"
     command -v docker >/dev/null || die "Docker est requis : https://docs.docker.com/engine/install/"
     getent group docker >/dev/null || die "le groupe 'docker' est introuvable"
-    for f in "$SERVICE" "$SERVICE.service" docker-daemon.json env.example; do
+    for f in "$SERVICE" "$SERVICE.service" docker-daemon.json config.example.toml; do
         [[ -f $f ]] || die "fichier '$f' manquant, lancez le script depuis l'archive extraite"
     done
 
@@ -51,12 +51,12 @@ main() {
     install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$LOG_DIR"
 
     first_install=false
-    if [[ ! -f $PREFIX/.env ]]; then
+    if [[ ! -f $PREFIX/config.toml ]]; then
         first_install=true
-        info "Création de $PREFIX/.env à partir du modèle"
-        install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 600 env.example "$PREFIX/.env"
+        info "Création de $PREFIX/config.toml à partir du modèle"
+        install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 600 config.example.toml "$PREFIX/config.toml"
     else
-        info "$PREFIX/.env existant conservé (voir env.example pour les nouvelles options)"
+        info "$PREFIX/config.toml existant conservé (voir config.example.toml pour les nouvelles options)"
     fi
 
     info "Installation du service systemd"
@@ -82,7 +82,7 @@ main() {
     echo
     echo "Étapes suivantes :"
     if $first_install; then
-        echo "  - Renseignez $PREFIX/.env (WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID)"
+        echo "  - Renseignez $PREFIX/config.toml (secret, App ID et Installation ID)"
     fi
     cat <<EOF
   - Copiez la clé privée de la GitHub App :
