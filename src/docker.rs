@@ -80,6 +80,27 @@ fn container_info(c: ContainerSummary) -> Result<ContainerInfo> {
     })
 }
 
+fn container_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
+    ContainerCreateBody {
+        image: Some(spec.image.clone()),
+        cmd: Some(spec.cmd.clone()),
+        labels: Some(spec.labels.clone()),
+        host_config: Some(HostConfig {
+            tmpfs: spec
+                .work_tmpfs_size
+                .as_ref()
+                .map(|size| HashMap::from([(WORK_DIR.into(), format!("size={size},exec"))])),
+            memory: Some(spec.memory_bytes),
+            // Swap désactivé : la limite mémoire est stricte.
+            memory_swap: Some(spec.memory_bytes),
+            security_opt: Some(vec!["no-new-privileges:true".into()]),
+            cap_drop: Some(vec!["ALL".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 impl ContainerRuntime for DockerRuntime {
     async fn image_exists(&self, image: &str) -> Result<bool> {
         match self
@@ -145,24 +166,7 @@ impl ContainerRuntime for DockerRuntime {
     }
 
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<()> {
-        let body = ContainerCreateBody {
-            image: Some(spec.image.clone()),
-            cmd: Some(spec.cmd.clone()),
-            labels: Some(spec.labels.clone()),
-            host_config: Some(HostConfig {
-                tmpfs: Some(HashMap::from([(
-                    WORK_DIR.into(),
-                    format!("size={},exec", spec.work_tmpfs_size),
-                )])),
-                memory: Some(spec.memory_bytes),
-                // Swap désactivé : la limite mémoire est stricte.
-                memory_swap: Some(spec.memory_bytes),
-                security_opt: Some(vec!["no-new-privileges:true".into()]),
-                cap_drop: Some(vec!["ALL".into()]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let body = container_create_body(spec);
         let options = CreateContainerOptions {
             name: Some(spec.name.clone()),
             ..Default::default()
@@ -212,6 +216,26 @@ impl ContainerRuntime for DockerRuntime {
 mod tests {
     use super::*;
     use bollard::models::ErrorDetail;
+
+    #[test]
+    fn work_tmpfs_is_omitted_when_disabled() {
+        let mut spec = ContainerSpec {
+            name: "test".into(),
+            image: "runner:test".into(),
+            cmd: vec![],
+            labels: HashMap::new(),
+            memory_bytes: 512 * 1024 * 1024,
+            work_tmpfs_size: None,
+        };
+        let body = serde_json::to_value(container_create_body(&spec)).unwrap();
+        assert!(body["HostConfig"].get("Tmpfs").is_none());
+        assert_eq!(body["HostConfig"]["Memory"], spec.memory_bytes);
+        assert_eq!(body["HostConfig"]["MemorySwap"], spec.memory_bytes);
+
+        spec.work_tmpfs_size = Some("2G".into());
+        let body = serde_json::to_value(container_create_body(&spec)).unwrap();
+        assert_eq!(body["HostConfig"]["Tmpfs"][WORK_DIR], "size=2G,exec");
+    }
 
     #[test]
     fn pull_errors_are_reported() {

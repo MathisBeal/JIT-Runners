@@ -42,6 +42,10 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
             profile = %profile.label,
             aliases = ?profile.aliases,
             refresh_cron = ?profile.refresh_cron,
+            max_concurrent = profile.max_concurrent.unwrap_or(cfg.runner.max_concurrent_runners),
+            memory_mb = profile.memory_mb.unwrap_or(cfg.runner.runner_memory_mb),
+            work_tmpfs_size = profile.work_tmpfs_size.as_deref().unwrap_or(&cfg.runner.runner_work_tmpfs_size),
+            exclusive = profile.exclusive,
             "Profil runner configuré (cron en UTC)"
         );
         if runtime.image_exists(&profile.image).await? {

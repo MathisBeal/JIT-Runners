@@ -18,7 +18,7 @@ Le nombre de runners simultanés est limité, les jobs excédentaires sont mis e
 |---|---|
 | Sécurité webhook | Signature `X-Hub-Signature-256` vérifiée (HMAC SHA-256, temps constant) |
 | Token GitHub | Token d'installation mis en cache ~50 min |
-| Isolation | `cap_drop=ALL`, `no-new-privileges`, limite mémoire stricte (sans swap), `_work` en tmpfs |
+| Isolation | `cap_drop=ALL`, `no-new-privileges`, limite mémoire stricte (sans swap), `_work` en tmpfs par défaut |
 | Timeout | Conteneur détruit après `runners.timeout_minutes`, runner désenregistré de GitHub |
 | Échec de démarrage | Conteneur supprimé et enregistrement du runner nettoyé côté GitHub |
 | Redémarrage | Les conteneurs encore actifs sont repris, les conteneurs terminés sont supprimés |
@@ -54,14 +54,34 @@ reste dans un fichier PEM séparé.
 | `runners.max_concurrent` | `2` | Runners simultanés maximum |
 | `runners.group_id` | `1` | Groupe de runners |
 | `runners.memory_mb` | `4096` | Limite mémoire par runner, en Mio |
-| `runners.work_tmpfs_size` | `2G` | Taille maximale du tmpfs de travail |
+| `runners.work_tmpfs_size` | `2G` | Taille maximale du tmpfs de travail ; `"0"` le désactive |
 | `runners.timeout_minutes` | `360` | Durée de vie maximale d'un runner |
 | `profiles.<label>.image` | *(au moins un profil obligatoire)* | Image Docker associée au label |
 | `profiles.<label>.aliases` | `[]` | Autres labels permettant de sélectionner le même profil |
 | `profiles.<label>.refresh_cron` | *(désactivé)* | Planification du pull de l'image en UTC, au format cron à cinq champs |
+| `profiles.<label>.max_concurrent` | `runners.max_concurrent` | Limite de runners simultanés pour ce profil |
+| `profiles.<label>.memory_mb` | `runners.memory_mb` | Limite mémoire d'un runner de ce profil, en Mio |
+| `profiles.<label>.work_tmpfs_size` | `runners.work_tmpfs_size` | Taille du tmpfs pour ce profil ; `"0"` le désactive |
+| `profiles.<label>.exclusive` | `false` | N'exécute ce profil qu'en l'absence de tout autre runner géré |
 | `logs.directory` | `logs` | Répertoire des fichiers de logs |
 | `logs.retention_days` | `7` | Nombre de jours de logs conservés |
 | `logs.level` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
+
+### Stockage du dossier de travail
+
+Par défaut, `/home/runner/_work` est monté en tmpfs : les fichiers occupent de la mémoire et
+comptent dans la limite `runners.memory_mb`, en plus des processus du runner. Pour utiliser le
+stockage Docker à la place, configurez :
+
+```toml
+[runners]
+work_tmpfs_size = "0"
+```
+
+Le dossier utilise alors la couche inscriptible du conteneur, sauf si l'image ou Docker y prévoit
+un autre montage. Cette couche est supprimée avec le conteneur. Prévoyez suffisamment d'espace
+disque pour les builds simultanés (jusqu'à `runners.max_concurrent` fois la taille d'un build,
+en plus des images et des logs). La limite mémoire reste appliquée aux processus et au cache.
 
 ## Logs
 
@@ -100,6 +120,13 @@ refresh_cron = "0 3 * * *"
 
 [profiles.jit-rust]
 image = "ghcr.io/example/runner-rust:stable"
+max_concurrent = 1
+memory_mb = 8192
+work_tmpfs_size = "0"
+
+# [profiles.jit-heavy]
+# image = "ghcr.io/example/runner-heavy:stable"
+# exclusive = true
 ```
 
 Le workflow choisit exactement un profil, par exemple `runs-on: [self-hosted, linux, jit-rust]`.
@@ -115,6 +142,22 @@ Deux profils ne peuvent pas utiliser la même référence d'image : utilisez des
 plusieurs labels pour une même image. La configuration est refusée par `verify` et `serve` en cas
 de doublon. Les références sont comparées telles qu'elles sont écrites ; deux tags distincts restent
 autorisés, même s'ils pointent actuellement vers la même image.
+
+Les limites propres à un profil sont facultatives. La limite globale `runners.max_concurrent`
+continue de s'appliquer à l'ensemble des profils : par exemple, avec une limite globale de 3 et
+une limite de 1 pour `jit-rust`, un seul runner `jit-rust` peut tourner parmi les trois. Les alias
+d'un profil partagent sa limite.
+
+Un profil `exclusive = true` ne lance qu'un runner à la fois et aucun autre runner géré par ce
+service ne peut tourner simultanément. Lorsqu'un job exclusif attend, les nouveaux runners patientent
+pendant que les runners actifs terminent, puis le job exclusif démarre. Les runners repris au
+redémarrage comptent aussi dans les limites ; si leur profil ne peut pas être identifié, ils sont
+considérés comme exclusifs jusqu'à leur fin. Si la suppression d'un conteneur échoue, sa place reste
+occupée et la suppression est réessayée. L'exclusivité ne s'applique pas aux autres services ou
+conteneurs Docker et suppose une seule instance de l'orchestrateur.
+
+La limite mémoire Docker n'est pas une réservation : dimensionnez la RAM disponible pour les
+runners susceptibles de tourner ensemble, leurs tmpfs et le système.
 
 Ne demandez pas seulement les labels communs (`self-hosted`, `linux`), car GitHub peut alors attribuer
 le job à n'importe quel runner compatible. Réservez aussi ces labels aux runners appropriés.

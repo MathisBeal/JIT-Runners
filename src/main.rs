@@ -22,7 +22,7 @@ use crate::config::Config;
     about = "Orchestrateur de runners GitHub Actions éphémères (JIT)"
 )]
 struct Cli {
-    /// Chemin du fichier TOML de configuration
+    /// Chemin du fichier TOML (désactiver le tmpfs avec runners.work_tmpfs_size = "0")
     #[arg(long, default_value = "config.toml", global = true)]
     config: PathBuf,
 
