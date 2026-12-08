@@ -50,7 +50,7 @@ pub struct ContainerSpec {
     pub cmd: Vec<String>,
     pub labels: HashMap<String, String>,
     pub memory_bytes: i64,
-    pub work_tmpfs_size: String,
+    pub work_tmpfs_size: Option<String>,
 }
 
 /// Conteneur existant, tel que vu par le runtime.
@@ -373,7 +373,8 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 (IMAGE_LABEL.into(), job.profile.image.clone()),
             ]),
             memory_bytes: self.cfg.memory_bytes(),
-            work_tmpfs_size: self.cfg.runner_work_tmpfs_size.clone(),
+            work_tmpfs_size: (self.cfg.runner_work_tmpfs_size != "0")
+                .then(|| self.cfg.runner_work_tmpfs_size.clone()),
         }
     }
 
@@ -642,6 +643,19 @@ mod tests {
         assert_eq!(runtime.removed(), ["gh-runner-42"]);
         // Un runner JIT terminé se désenregistre seul : rien à supprimer côté GitHub.
         assert_eq!(registry.deleted(), Vec::<(String, u64)>::new());
+    }
+
+    #[tokio::test]
+    async fn zero_work_tmpfs_size_disables_mount_for_runner() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mut cfg = config(1);
+        cfg.runner_work_tmpfs_size = "0".into();
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(runtime.clone(), registry, cfg, profiles));
+        runtime.finish("gh-runner-1", 0);
+        mgr.run_job(job(1)).await;
+        assert_eq!(runtime.started.lock().unwrap()[0].work_tmpfs_size, None);
     }
 
     #[tokio::test]

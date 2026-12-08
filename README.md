@@ -18,7 +18,7 @@ Le nombre de runners simultanés est limité, les jobs excédentaires sont mis e
 |---|---|
 | Sécurité webhook | Signature `X-Hub-Signature-256` vérifiée (HMAC SHA-256, temps constant) |
 | Token GitHub | Token d'installation mis en cache ~50 min |
-| Isolation | `cap_drop=ALL`, `no-new-privileges`, limite mémoire stricte (sans swap), `_work` en tmpfs |
+| Isolation | `cap_drop=ALL`, `no-new-privileges`, limite mémoire stricte (sans swap), `_work` en tmpfs par défaut |
 | Timeout | Conteneur détruit après `runners.timeout_minutes`, runner désenregistré de GitHub |
 | Échec de démarrage | Conteneur supprimé et enregistrement du runner nettoyé côté GitHub |
 | Redémarrage | Les conteneurs encore actifs sont repris, les conteneurs terminés sont supprimés |
@@ -54,7 +54,7 @@ reste dans un fichier PEM séparé.
 | `runners.max_concurrent` | `2` | Runners simultanés maximum |
 | `runners.group_id` | `1` | Groupe de runners |
 | `runners.memory_mb` | `4096` | Limite mémoire par runner, en Mio |
-| `runners.work_tmpfs_size` | `2G` | Taille maximale du tmpfs de travail |
+| `runners.work_tmpfs_size` | `2G` | Taille maximale du tmpfs de travail ; `"0"` le désactive |
 | `runners.timeout_minutes` | `360` | Durée de vie maximale d'un runner |
 | `profiles.<label>.image` | *(au moins un profil obligatoire)* | Image Docker associée au label |
 | `profiles.<label>.aliases` | `[]` | Autres labels permettant de sélectionner le même profil |
@@ -62,6 +62,22 @@ reste dans un fichier PEM séparé.
 | `logs.directory` | `logs` | Répertoire des fichiers de logs |
 | `logs.retention_days` | `7` | Nombre de jours de logs conservés |
 | `logs.level` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
+
+### Stockage du dossier de travail
+
+Par défaut, `/home/runner/_work` est monté en tmpfs : les fichiers occupent de la mémoire et
+comptent dans la limite `runners.memory_mb`, en plus des processus du runner. Pour utiliser le
+stockage Docker à la place, configurez :
+
+```toml
+[runners]
+work_tmpfs_size = "0"
+```
+
+Le dossier utilise alors la couche inscriptible du conteneur, sauf si l'image ou Docker y prévoit
+un autre montage. Cette couche est supprimée avec le conteneur. Prévoyez suffisamment d'espace
+disque pour les builds simultanés (jusqu'à `runners.max_concurrent` fois la taille d'un build,
+en plus des images et des logs). La limite mémoire reste appliquée aux processus et au cache.
 
 ## Logs
 

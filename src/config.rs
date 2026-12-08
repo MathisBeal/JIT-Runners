@@ -383,6 +383,13 @@ image = "runner:rust"
     }
 
     #[test]
+    fn accepts_zero_to_disable_work_tmpfs() {
+        let contents = format!("{VALID}\n[runners]\nwork_tmpfs_size = '0'\n");
+        let cfg = Config::parse(&contents).unwrap();
+        assert_eq!(cfg.app.runner.runner_work_tmpfs_size, "0");
+    }
+
+    #[test]
     fn rejects_invalid_profiles_and_limits() {
         for invalid in [
             VALID.replace("[profiles.jit-rust]", "[profiles.JIT]"),

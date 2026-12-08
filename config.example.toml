@@ -13,7 +13,7 @@ bind_addr = "127.0.0.1:8000"
 max_concurrent = 2
 group_id = 1
 memory_mb = 4096
-work_tmpfs_size = "2G"
+work_tmpfs_size = "2G" # "0" désactive le tmpfs et utilise le stockage Docker
 timeout_minutes = 360
 
 [profiles.jit]
