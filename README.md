@@ -59,6 +59,10 @@ reste dans un fichier PEM séparé.
 | `profiles.<label>.image` | *(au moins un profil obligatoire)* | Image Docker associée au label |
 | `profiles.<label>.aliases` | `[]` | Autres labels permettant de sélectionner le même profil |
 | `profiles.<label>.refresh_cron` | *(désactivé)* | Planification du pull de l'image en UTC, au format cron à cinq champs |
+| `profiles.<label>.max_concurrent` | `runners.max_concurrent` | Limite de runners simultanés pour ce profil |
+| `profiles.<label>.memory_mb` | `runners.memory_mb` | Limite mémoire d'un runner de ce profil, en Mio |
+| `profiles.<label>.work_tmpfs_size` | `runners.work_tmpfs_size` | Taille du tmpfs pour ce profil ; `"0"` le désactive |
+| `profiles.<label>.exclusive` | `false` | N'exécute ce profil qu'en l'absence de tout autre runner géré |
 | `logs.directory` | `logs` | Répertoire des fichiers de logs |
 | `logs.retention_days` | `7` | Nombre de jours de logs conservés |
 | `logs.level` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
@@ -116,6 +120,13 @@ refresh_cron = "0 3 * * *"
 
 [profiles.jit-rust]
 image = "ghcr.io/example/runner-rust:stable"
+max_concurrent = 1
+memory_mb = 8192
+work_tmpfs_size = "0"
+
+# [profiles.jit-heavy]
+# image = "ghcr.io/example/runner-heavy:stable"
+# exclusive = true
 ```
 
 Le workflow choisit exactement un profil, par exemple `runs-on: [self-hosted, linux, jit-rust]`.
@@ -131,6 +142,22 @@ Deux profils ne peuvent pas utiliser la même référence d'image : utilisez des
 plusieurs labels pour une même image. La configuration est refusée par `verify` et `serve` en cas
 de doublon. Les références sont comparées telles qu'elles sont écrites ; deux tags distincts restent
 autorisés, même s'ils pointent actuellement vers la même image.
+
+Les limites propres à un profil sont facultatives. La limite globale `runners.max_concurrent`
+continue de s'appliquer à l'ensemble des profils : par exemple, avec une limite globale de 3 et
+une limite de 1 pour `jit-rust`, un seul runner `jit-rust` peut tourner parmi les trois. Les alias
+d'un profil partagent sa limite.
+
+Un profil `exclusive = true` ne lance qu'un runner à la fois et aucun autre runner géré par ce
+service ne peut tourner simultanément. Lorsqu'un job exclusif attend, les nouveaux runners patientent
+pendant que les runners actifs terminent, puis le job exclusif démarre. Les runners repris au
+redémarrage comptent aussi dans les limites ; si leur profil ne peut pas être identifié, ils sont
+considérés comme exclusifs jusqu'à leur fin. Si la suppression d'un conteneur échoue, sa place reste
+occupée et la suppression est réessayée. L'exclusivité ne s'applique pas aux autres services ou
+conteneurs Docker et suppose une seule instance de l'orchestrateur.
+
+La limite mémoire Docker n'est pas une réservation : dimensionnez la RAM disponible pour les
+runners susceptibles de tourner ensemble, leurs tmpfs et le système.
 
 Ne demandez pas seulement les labels communs (`self-hosted`, `linux`), car GitHub peut alors attribuer
 le job à n'importe quel runner compatible. Réservez aussi ces labels aux runners appropriés.

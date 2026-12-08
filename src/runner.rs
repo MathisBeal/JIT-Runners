@@ -1,14 +1,14 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use tokio::{
-    sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc},
+    sync::{Notify, RwLock, mpsc},
     task::JoinHandle,
 };
 use tracing::{Instrument, error, info, info_span, warn};
@@ -20,6 +20,7 @@ const JOB_ID_LABEL: &str = "io.github.gh-jit-orchestrator.job-id";
 const REPO_LABEL: &str = "io.github.gh-jit-orchestrator.repository";
 const PROFILE_LABEL: &str = "io.github.gh-jit-orchestrator.profile";
 const IMAGE_LABEL: &str = "io.github.gh-jit-orchestrator.image";
+const EXCLUSIVE_LABEL: &str = "io.github.gh-jit-orchestrator.exclusive";
 
 /// Job GitHub Actions en attente d'un runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,20 +98,140 @@ enum Outcome {
     TimedOut,
 }
 
+#[derive(Default)]
+struct AdmissionState {
+    active: usize,
+    by_profile: HashMap<String, usize>,
+    exclusive: usize,
+    waiting_exclusive: usize,
+}
+
+#[derive(Default)]
+struct Admission {
+    state: Mutex<AdmissionState>,
+    changed: Notify,
+}
+
+struct AdmissionPermit {
+    admission: Arc<Admission>,
+    profile: String,
+    exclusive: bool,
+}
+
+impl Drop for AdmissionPermit {
+    fn drop(&mut self) {
+        let mut state = self.admission.state.lock().expect("admission verrouillée");
+        state.active -= 1;
+        if self.exclusive {
+            state.exclusive -= 1;
+        }
+        let count = state
+            .by_profile
+            .get_mut(&self.profile)
+            .expect("profil actif");
+        *count -= 1;
+        if *count == 0 {
+            state.by_profile.remove(&self.profile);
+        }
+        drop(state);
+        self.admission.changed.notify_waiters();
+    }
+}
+
+struct ExclusiveWaiter {
+    admission: Arc<Admission>,
+    waiting: bool,
+}
+
+impl Drop for ExclusiveWaiter {
+    fn drop(&mut self) {
+        if self.waiting {
+            let mut state = self.admission.state.lock().expect("admission verrouillée");
+            state.waiting_exclusive -= 1;
+            drop(state);
+            self.admission.changed.notify_waiters();
+        }
+    }
+}
+
+impl Admission {
+    fn restore(self: &Arc<Self>, profile: &str, exclusive: bool) -> AdmissionPermit {
+        let mut state = self.state.lock().expect("admission verrouillée");
+        state.active += 1;
+        *state.by_profile.entry(profile.to_owned()).or_default() += 1;
+        state.exclusive += usize::from(exclusive);
+        AdmissionPermit {
+            admission: Arc::clone(self),
+            profile: profile.to_owned(),
+            exclusive,
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        profile: &RunnerProfile,
+        global_limit: u32,
+    ) -> AdmissionPermit {
+        let mut waiter = if profile.exclusive {
+            self.state
+                .lock()
+                .expect("admission verrouillée")
+                .waiting_exclusive += 1;
+            Some(ExclusiveWaiter {
+                admission: Arc::clone(self),
+                waiting: true,
+            })
+        } else {
+            None
+        };
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("admission verrouillée");
+                let available = if profile.exclusive {
+                    state.active == 0
+                } else {
+                    state.exclusive == 0
+                        && state.waiting_exclusive == 0
+                        && state.active < global_limit as usize
+                        && state.by_profile.get(&profile.label).copied().unwrap_or(0)
+                            < profile.max_concurrent.unwrap_or(global_limit) as usize
+                };
+                if available {
+                    if let Some(waiter) = &mut waiter {
+                        waiter.waiting = false;
+                        state.waiting_exclusive -= 1;
+                    }
+                    state.active += 1;
+                    *state.by_profile.entry(profile.label.clone()).or_default() += 1;
+                    state.exclusive += usize::from(profile.exclusive);
+                    return AdmissionPermit {
+                        admission: Arc::clone(self),
+                        profile: profile.label.clone(),
+                        exclusive: profile.exclusive,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Cycle de vie des runners éphémères : config JIT, conteneur, supervision et nettoyage.
 pub struct RunnerManager<C, R> {
     runtime: C,
     registry: R,
     cfg: RunnerConfig,
     profiles: Vec<RunnerProfile>,
-    slots: Arc<Semaphore>,
+    admission: Arc<Admission>,
     image_locks: HashMap<String, Arc<RwLock<()>>>,
     image_operations: RwLock<()>,
 }
 
 impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     pub fn new(runtime: C, registry: R, cfg: RunnerConfig, profiles: Vec<RunnerProfile>) -> Self {
-        let slots = Arc::new(Semaphore::new(cfg.max_concurrent_runners as usize));
         let image_locks = profiles
             .iter()
             .map(|profile| (profile.image.clone(), Arc::new(RwLock::new(()))))
@@ -120,7 +241,7 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             registry,
             cfg,
             profiles,
-            slots,
+            admission: Arc::new(Admission::default()),
             image_locks,
             image_operations: RwLock::new(()),
         }
@@ -251,8 +372,31 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
 
             if container.running {
                 span.in_scope(|| info!(container = %id, "Reprise du suivi d'un runner existant"));
-                // Les runners repris occupent un slot, dans la limite de ceux disponibles.
-                let permit = self.slots.clone().try_acquire_owned().ok();
+                let profile = container.labels.get(PROFILE_LABEL).and_then(|label| {
+                    self.profiles
+                        .iter()
+                        .find(|profile| profile.label.eq_ignore_ascii_case(label))
+                });
+                let saved_exclusive = match container
+                    .labels
+                    .get(EXCLUSIVE_LABEL)
+                    .map(String::as_str)
+                {
+                    Some("true") => true,
+                    Some("false") | None => false,
+                    Some(value) => {
+                        span.in_scope(|| warn!(container = %id, value, "Indicateur d'exclusivité inconnu, reprise exclusive"));
+                        true
+                    }
+                };
+                let exclusive = profile.is_none_or(|profile| profile.exclusive) || saved_exclusive;
+                let profile_name = profile.map_or("", |profile| profile.label.as_str());
+                if profile.is_none() {
+                    span.in_scope(
+                        || warn!(container = %id, "Profil du runner inconnu, reprise exclusive"),
+                    );
+                }
+                let permit = self.admission.restore(profile_name, exclusive);
                 let reference = container
                     .labels
                     .get(IMAGE_LABEL)
@@ -268,7 +412,7 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 let this = Arc::clone(self);
                 supervisors.push(tokio::spawn(
                     async move {
-                        let _permit: Option<OwnedSemaphorePermit> = permit;
+                        let _permit = permit;
                         let _image_guards = image_guards;
                         if let Err(e) = this.supervise(&id).await {
                             error!("{e:#}");
@@ -300,12 +444,16 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 return;
             };
             let (_permit, _image_guard) = loop {
-                let Ok(permit) = self.slots.clone().acquire_owned().await else {
-                    error!("Semaphore des runners fermée");
-                    return;
-                };
+                let permit = self
+                    .admission
+                    .acquire(&job.profile, self.cfg.max_concurrent_runners)
+                    .await;
                 match Arc::clone(image_lock).try_read_owned() {
                     Ok(guard) => break (permit, guard),
+                    Err(_) if job.profile.exclusive => {
+                        let guard = Arc::clone(image_lock).read_owned().await;
+                        break (permit, guard);
+                    }
                     Err(_) => {
                         drop(permit);
                         drop(Arc::clone(image_lock).read_owned().await);
@@ -343,7 +491,7 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
 
         let spec = self.container_spec(job, jit.encoded_jit_config);
         if let Err(e) = self.runtime.create_and_start(&spec).await {
-            self.remove_container(&spec.name).await;
+            self.remove_container_until_gone(&spec.name).await;
             self.discard_runner(&job.repo, jit.runner_id).await;
             return Err(e);
         }
@@ -371,10 +519,13 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 (REPO_LABEL.into(), job.repo.clone()),
                 (PROFILE_LABEL.into(), job.profile.label.clone()),
                 (IMAGE_LABEL.into(), job.profile.image.clone()),
+                (EXCLUSIVE_LABEL.into(), job.profile.exclusive.to_string()),
             ]),
-            memory_bytes: self.cfg.memory_bytes(),
-            work_tmpfs_size: (self.cfg.runner_work_tmpfs_size != "0")
-                .then(|| self.cfg.runner_work_tmpfs_size.clone()),
+            memory_bytes: self.cfg.profile_memory_bytes(&job.profile),
+            work_tmpfs_size: self
+                .cfg
+                .profile_work_tmpfs_size(&job.profile)
+                .map(str::to_owned),
         }
     }
 
@@ -400,15 +551,31 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 Ok(Outcome::TimedOut)
             }
         };
-        self.remove_container(container).await;
+        self.remove_container_until_gone(container).await;
         outcome
     }
 
-    async fn remove_container(&self, container: &str) {
+    async fn remove_container(&self, container: &str) -> bool {
         match self.runtime.remove(container).await {
-            Ok(true) => info!(container, "Conteneur supprimé"),
-            Ok(false) => {}
-            Err(e) => warn!(container, "{e:#}"),
+            Ok(true) => {
+                info!(container, "Conteneur supprimé");
+                true
+            }
+            Ok(false) => true,
+            Err(e) => {
+                warn!(container, "{e:#}");
+                false
+            }
+        }
+    }
+
+    async fn remove_container_until_gone(&self, container: &str) {
+        while !self.remove_container(container).await {
+            warn!(
+                container,
+                "La place du runner reste occupée ; nouvelle tentative de suppression dans 10 secondes"
+            );
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     }
 
@@ -428,7 +595,7 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex};
 
     use anyhow::anyhow;
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, Semaphore};
 
     use super::*;
 
@@ -447,6 +614,8 @@ mod tests {
         fail_pull: bool,
         image_ids: HashMap<String, String>,
         listed: Mutex<usize>,
+        fail_removals: Mutex<usize>,
+        remove_attempts: Mutex<usize>,
     }
 
     impl MockRuntime {
@@ -517,6 +686,12 @@ mod tests {
             }
         }
         async fn remove(&self, name: &str) -> Result<bool> {
+            *self.remove_attempts.lock().unwrap() += 1;
+            let mut failures = self.fail_removals.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(anyhow!("suppression simulée impossible"));
+            }
             self.removed.lock().unwrap().push(name.into());
             Ok(true)
         }
@@ -767,14 +942,14 @@ mod tests {
         assert_eq!(supervisors.len(), 1);
         assert_eq!(runtime.removed(), ["stopped"]);
         // Le runner repris occupe le seul slot disponible.
-        assert_eq!(mgr.slots.available_permits(), 0);
+        assert_eq!(mgr.admission.state.lock().unwrap().active, 1);
 
         runtime.finish("running", 0);
         for handle in supervisors {
             handle.await.unwrap();
         }
         assert_eq!(runtime.removed(), ["stopped", "running"]);
-        assert_eq!(mgr.slots.available_permits(), 1);
+        assert_eq!(mgr.admission.state.lock().unwrap().active, 0);
     }
 
     #[tokio::test]
@@ -1036,12 +1211,271 @@ mod tests {
             ..Default::default()
         };
         let runner = tokio::spawn(Arc::clone(&mgr).run_job(other));
-        until(|| mgr.slots.available_permits() == 0).await;
+        until(|| mgr.admission.state.lock().unwrap().active == 1).await;
         assert!(registry.labels.lock().unwrap().is_empty());
         gate.add_permits(1);
         refreshing.await.unwrap().unwrap();
         until(|| runtime.started().len() == 1).await;
         runtime.finish("gh-runner-1", 0);
         runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_limit_does_not_block_other_profiles() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(1), jit(2), jit(3)]);
+        let mut cfg = config(2);
+        cfg.runner_images[0].max_concurrent = Some(1);
+        cfg.runner_images[0].memory_mb = Some(1024);
+        cfg.runner_images[0].work_tmpfs_size = Some("0".into());
+        cfg.runner_images.push(RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry,
+            cfg,
+            profiles.clone(),
+        ));
+        let mut first_job = job(1);
+        first_job.profile = profiles[0].clone();
+        let mut second_job = job(2);
+        second_job.profile = profiles[0].clone();
+        let mut other_job = job(3);
+        other_job.profile = profiles[1].clone();
+        let first = tokio::spawn(Arc::clone(&mgr).run_job(first_job));
+        until(|| runtime.started().len() == 1).await;
+        let second = tokio::spawn(Arc::clone(&mgr).run_job(second_job));
+        let other = tokio::spawn(Arc::clone(&mgr).run_job(other_job));
+        until(|| runtime.started().len() == 2).await;
+        assert_eq!(runtime.started(), ["gh-runner-1", "gh-runner-3"]);
+        {
+            let specs = runtime.started.lock().unwrap();
+            assert_eq!(specs[0].memory_bytes, 1024 * 1024 * 1024);
+            assert_eq!(specs[0].work_tmpfs_size, None);
+            assert_eq!(specs[1].memory_bytes, 512 * 1024 * 1024);
+            assert_eq!(specs[1].work_tmpfs_size.as_deref(), Some("1G"));
+        }
+        runtime.finish("gh-runner-1", 0);
+        first.await.unwrap();
+        until(|| runtime.started().len() == 3).await;
+        runtime.finish("gh-runner-2", 0);
+        runtime.finish("gh-runner-3", 0);
+        second.await.unwrap();
+        other.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exclusive_job_waits_and_prevents_new_jobs() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(1), jit(2), jit(3)]);
+        let mut cfg = config(3);
+        cfg.runner_images.push(RunnerProfile {
+            label: "heavy".into(),
+            image: "runner:heavy".into(),
+            exclusive: true,
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry,
+            cfg,
+            profiles.clone(),
+        ));
+        let first = tokio::spawn(Arc::clone(&mgr).run_job(job(1)));
+        until(|| runtime.started().len() == 1).await;
+        let mut heavy_job = job(2);
+        heavy_job.profile = profiles[1].clone();
+        let heavy = tokio::spawn(Arc::clone(&mgr).run_job(heavy_job));
+        until(|| mgr.admission.state.lock().unwrap().waiting_exclusive == 1).await;
+        let other = tokio::spawn(Arc::clone(&mgr).run_job(job(3)));
+        tokio::task::yield_now().await;
+        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        runtime.finish("gh-runner-1", 0);
+        first.await.unwrap();
+        until(|| runtime.started().len() == 2).await;
+        assert_eq!(runtime.started(), ["gh-runner-1", "gh-runner-2"]);
+        assert_eq!(
+            runtime.started.lock().unwrap()[1].labels[EXCLUSIVE_LABEL],
+            "true"
+        );
+        runtime.finish("gh-runner-2", 0);
+        heavy.await.unwrap();
+        until(|| runtime.started().len() == 3).await;
+        runtime.finish("gh-runner-3", 0);
+        other.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_waiting_exclusive_releases_the_barrier() {
+        let admission = Arc::new(Admission::default());
+        let normal = job(1).profile;
+        let active = admission.acquire(&normal, 2).await;
+        let heavy = RunnerProfile {
+            exclusive: true,
+            ..normal.clone()
+        };
+        let waiting = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move { admission.acquire(&heavy, 2).await })
+        };
+        until(|| admission.state.lock().unwrap().waiting_exclusive == 1).await;
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(e) if e.is_cancelled()));
+        let second = admission.acquire(&normal, 2).await;
+        drop((active, second));
+    }
+
+    #[tokio::test]
+    async fn recovered_runners_over_global_limit_are_all_counted() {
+        let existing = ["old-1", "old-2"]
+            .into_iter()
+            .map(|id| ContainerInfo {
+                id: id.into(),
+                labels: HashMap::from([(PROFILE_LABEL.into(), "jit".into())]),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: true,
+            })
+            .collect();
+        let runtime = Arc::new(MockRuntime {
+            existing,
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mgr = manager(&runtime, &registry, 1);
+        let supervisors = mgr.recover_containers().await.unwrap();
+        assert_eq!(mgr.admission.state.lock().unwrap().active, 2);
+        let runner = tokio::spawn(Arc::clone(&mgr).run_job(job(1)));
+        runtime.finish("old-1", 0);
+        until(|| mgr.admission.state.lock().unwrap().active == 1).await;
+        assert!(runtime.started().is_empty());
+        runtime.finish("old-2", 0);
+        for supervisor in supervisors {
+            supervisor.await.unwrap();
+        }
+        until(|| runtime.started().len() == 1).await;
+        runtime.finish("gh-runner-1", 0);
+        runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovered_runner_counts_towards_profile_limit() {
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "old".into(),
+                labels: HashMap::from([(PROFILE_LABEL.into(), "jit".into())]),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: true,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1), jit(2)]);
+        let mut cfg = config(2);
+        cfg.runner_images[0].max_concurrent = Some(1);
+        cfg.runner_images.push(RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry,
+            cfg,
+            profiles.clone(),
+        ));
+        let supervisors = mgr.recover_containers().await.unwrap();
+        let mut same_job = job(1);
+        same_job.profile = profiles[0].clone();
+        let mut other_job = job(2);
+        other_job.profile = profiles[1].clone();
+        let same = tokio::spawn(Arc::clone(&mgr).run_job(same_job));
+        let other = tokio::spawn(Arc::clone(&mgr).run_job(other_job));
+        until(|| runtime.started().len() == 1).await;
+        assert_eq!(runtime.started(), ["gh-runner-2"]);
+        runtime.finish("old", 0);
+        for supervisor in supervisors {
+            supervisor.await.unwrap();
+        }
+        until(|| runtime.started().len() == 2).await;
+        runtime.finish("gh-runner-1", 0);
+        runtime.finish("gh-runner-2", 0);
+        same.await.unwrap();
+        other.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovered_exclusive_runner_blocks_other_profiles_after_config_change() {
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "exclusive-old".into(),
+                labels: HashMap::from([
+                    (PROFILE_LABEL.into(), "jit".into()),
+                    (EXCLUSIVE_LABEL.into(), "true".into()),
+                ]),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: true,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mgr = manager(&runtime, &registry, 2);
+        let supervisors = mgr.recover_containers().await.unwrap();
+        let runner = tokio::spawn(Arc::clone(&mgr).run_job(job(1)));
+        tokio::task::yield_now().await;
+        assert!(runtime.started().is_empty());
+        runtime.finish("exclusive-old", 0);
+        for supervisor in supervisors {
+            supervisor.await.unwrap();
+        }
+        until(|| runtime.started().len() == 1).await;
+        runtime.finish("gh-runner-1", 0);
+        runner.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_removal_keeps_capacity_occupied_until_retry() {
+        let runtime = Arc::new(MockRuntime {
+            fail_removals: Mutex::new(1),
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1), jit(2)]);
+        let mut cfg = config(3);
+        cfg.runner_images[0].exclusive = true;
+        cfg.runner_images.push(RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry,
+            cfg,
+            profiles.clone(),
+        ));
+        let mut first_job = job(1);
+        first_job.profile = profiles[0].clone();
+        let first = tokio::spawn(Arc::clone(&mgr).run_job(first_job));
+        until(|| runtime.started().len() == 1).await;
+        runtime.finish("gh-runner-1", 0);
+        until(|| *runtime.remove_attempts.lock().unwrap() == 1).await;
+        let mut second_job = job(2);
+        second_job.profile = profiles[1].clone();
+        let second = tokio::spawn(Arc::clone(&mgr).run_job(second_job));
+        tokio::task::yield_now().await;
+        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        first.await.unwrap();
+        until(|| runtime.started().len() == 2).await;
+        runtime.finish("gh-runner-2", 0);
+        second.await.unwrap();
     }
 }

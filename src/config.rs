@@ -126,6 +126,31 @@ impl RunnerConfig {
                     profile.label
                 );
             }
+            if profile.max_concurrent == Some(0) {
+                bail!(
+                    "profiles.{}.max_concurrent doit être supérieur à zéro",
+                    profile.label
+                );
+            }
+            if profile
+                .memory_mb
+                .is_some_and(|memory| !(6..=i64::MAX / (1024 * 1024)).contains(&memory))
+            {
+                bail!(
+                    "profiles.{}.memory_mb doit être une limite Docker valide d'au moins 6 Mio",
+                    profile.label
+                );
+            }
+            if profile
+                .work_tmpfs_size
+                .as_ref()
+                .is_some_and(|size| size.trim().is_empty())
+            {
+                bail!(
+                    "profiles.{}.work_tmpfs_size ne peut pas être vide",
+                    profile.label
+                );
+            }
             for name in profile.names() {
                 if name.is_empty() || name.chars().any(char::is_whitespace) {
                     bail!("Les noms de profil et alias doivent être non vides et sans espaces");
@@ -158,6 +183,20 @@ impl RunnerConfig {
         self.runner_memory_mb * 1024 * 1024
     }
 
+    pub fn profile_memory_bytes(&self, profile: &RunnerProfile) -> i64 {
+        profile
+            .memory_mb
+            .map_or_else(|| self.memory_bytes(), |memory| memory * 1024 * 1024)
+    }
+
+    pub fn profile_work_tmpfs_size<'a>(&'a self, profile: &'a RunnerProfile) -> Option<&'a str> {
+        let size = profile
+            .work_tmpfs_size
+            .as_deref()
+            .unwrap_or(&self.runner_work_tmpfs_size);
+        (size != "0").then_some(size)
+    }
+
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.runner_timeout_minutes * 60)
     }
@@ -169,6 +208,10 @@ pub struct RunnerProfile {
     pub image: String,
     pub aliases: Vec<String>,
     pub refresh_cron: Option<String>,
+    pub max_concurrent: Option<u32>,
+    pub memory_mb: Option<i64>,
+    pub work_tmpfs_size: Option<String>,
+    pub exclusive: bool,
 }
 
 impl RunnerProfile {
@@ -194,6 +237,11 @@ struct ProfileFile {
     #[serde(default)]
     aliases: Vec<String>,
     refresh_cron: Option<String>,
+    max_concurrent: Option<u32>,
+    memory_mb: Option<i64>,
+    work_tmpfs_size: Option<String>,
+    #[serde(default)]
+    exclusive: bool,
 }
 
 #[derive(Deserialize)]
@@ -314,6 +362,10 @@ impl Config {
                 image: profile.image,
                 aliases: profile.aliases,
                 refresh_cron: profile.refresh_cron,
+                max_concurrent: profile.max_concurrent,
+                memory_mb: profile.memory_mb,
+                work_tmpfs_size: profile.work_tmpfs_size,
+                exclusive: profile.exclusive,
             })
             .collect();
         runner.profiles()?;
@@ -387,6 +439,63 @@ image = "runner:rust"
         let contents = format!("{VALID}\n[runners]\nwork_tmpfs_size = '0'\n");
         let cfg = Config::parse(&contents).unwrap();
         assert_eq!(cfg.app.runner.runner_work_tmpfs_size, "0");
+    }
+
+    #[test]
+    fn profile_resources_override_global_defaults() {
+        let contents = VALID.replace(
+            "image = \"runner:rust\"",
+            "image = \"runner:rust\"\nmax_concurrent = 1\nmemory_mb = 8192\nwork_tmpfs_size = '0'\nexclusive = true",
+        );
+        let cfg = Config::parse(&contents).unwrap();
+        let profiles = cfg.app.runner.profiles().unwrap();
+        assert_eq!(profiles[0].max_concurrent, None);
+        assert_eq!(
+            cfg.app.runner.profile_memory_bytes(&profiles[0]),
+            4096 * 1024 * 1024
+        );
+        assert_eq!(
+            cfg.app.runner.profile_work_tmpfs_size(&profiles[0]),
+            Some("2G")
+        );
+        assert!(!profiles[0].exclusive);
+        assert_eq!(profiles[1].max_concurrent, Some(1));
+        assert_eq!(
+            cfg.app.runner.profile_memory_bytes(&profiles[1]),
+            8192 * 1024 * 1024
+        );
+        assert_eq!(cfg.app.runner.profile_work_tmpfs_size(&profiles[1]), None);
+        assert!(profiles[1].exclusive);
+
+        let reversed = VALID.replace(
+            "image = \"runner:rust\"",
+            "image = \"runner:rust\"\nwork_tmpfs_size = '4G'",
+        );
+        let reversed = format!("{reversed}\n[runners]\nwork_tmpfs_size = '0'\n");
+        let cfg = Config::parse(&reversed).unwrap();
+        let profiles = cfg.app.runner.profiles().unwrap();
+        assert_eq!(cfg.app.runner.profile_work_tmpfs_size(&profiles[0]), None);
+        assert_eq!(
+            cfg.app.runner.profile_work_tmpfs_size(&profiles[1]),
+            Some("4G")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_profile_resources() {
+        for field in [
+            "max_concurrent = 0",
+            "memory_mb = 5",
+            "memory_mb = 9223372036854775807",
+            "work_tmpfs_size = ' '",
+            "exclusive = 'true'",
+        ] {
+            let contents = VALID.replace(
+                "image = \"runner:rust\"",
+                &format!("image = \"runner:rust\"\n{field}"),
+            );
+            assert!(Config::parse(&contents).is_err(), "{field}");
+        }
     }
 
     #[test]

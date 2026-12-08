@@ -23,6 +23,10 @@ image = "ghcr.io/actions/actions-runner:latest"
 
 # [profiles.jit-rust]
 # image = "ghcr.io/example/runner-rust:stable"
+# max_concurrent = 1
+# memory_mb = 8192
+# work_tmpfs_size = "0"
+# exclusive = false
 
 [logs]
 directory = "/var/log/gh-jit-orchestrator"
