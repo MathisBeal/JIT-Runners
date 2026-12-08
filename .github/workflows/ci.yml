@@ -26,5 +26,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck deploy/install.sh deploy/test-install.sh
+      - run: shellcheck deploy/install.sh deploy/test-install.sh deploy/uninstall.sh deploy/test-uninstall.sh
       - run: ./deploy/test-install.sh
+      - run: ./deploy/test-uninstall.sh

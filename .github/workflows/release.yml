@@ -61,12 +61,14 @@ jobs:
 
       - name: Package
         run: |
-          name="gh-jit-orchestrator-${TAG}-x86_64-linux"
-          mkdir -p "dist/${name}"
-          cp target/release/gh-jit-orchestrator "dist/${name}/"
-          cp deploy/install.sh deploy/gh-jit-orchestrator.service deploy/docker-daemon.json "dist/${name}/"
+          name="yeet-runner-${TAG}-x86_64-linux"
+          mkdir -p "dist/${name}/assets" "dist/${name}/docs"
+          cp target/release/yeet-runner "dist/${name}/"
+          cp deploy/install.sh deploy/uninstall.sh deploy/yeet-runner.service deploy/docker-daemon.json "dist/${name}/"
           cp config.example.toml "dist/${name}/"
           cp README.md CHANGELOG.md "dist/${name}/"
+          cp assets/yeet-runner-logo.png assets/yeet-runner.png "dist/${name}/assets/"
+          cp docs/configuration.md docs/operations.md docs/development.md "dist/${name}/docs/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
           echo "ARCHIVE=dist/${name}.tar.gz" >> "$GITHUB_ENV"

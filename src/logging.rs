@@ -156,15 +156,11 @@ mod tests {
     #[test]
     fn purges_only_expired_application_logs() {
         let dir = tempfile::tempdir().unwrap();
-        let today = touch(
-            dir.path(),
-            "gh-jit-orchestrator.2026-12-07.log",
-            Duration::ZERO,
-        );
-        let recent = touch(dir.path(), "gh-jit-orchestrator.2026-12-01.log", 6 * DAY);
-        let expired = touch(dir.path(), "gh-jit-orchestrator.2026-11-30.log", 8 * DAY);
+        let today = touch(dir.path(), "yeet-runner.2026-12-07.log", Duration::ZERO);
+        let recent = touch(dir.path(), "yeet-runner.2026-12-01.log", 6 * DAY);
+        let expired = touch(dir.path(), "yeet-runner.2026-11-30.log", 8 * DAY);
         let foreign = touch(dir.path(), "other.2026-11-01.log", 30 * DAY);
-        let backup = touch(dir.path(), "gh-jit-orchestrator.backup.log", 30 * DAY);
+        let backup = touch(dir.path(), "yeet-runner.backup.log", 30 * DAY);
 
         assert_eq!(purge_old_logs(dir.path(), retention(7)).unwrap(), 1);
         assert!(today.exists() && recent.exists() && foreign.exists() && backup.exists());
@@ -176,14 +172,10 @@ mod tests {
         // Service arrêté 3 semaines : peu de fichiers, mais tous trop vieux.
         let dir = tempfile::tempdir().unwrap();
         let old = [
-            touch(dir.path(), "gh-jit-orchestrator.2026-11-10.log", 27 * DAY),
-            touch(dir.path(), "gh-jit-orchestrator.2026-11-15.log", 22 * DAY),
+            touch(dir.path(), "yeet-runner.2026-11-10.log", 27 * DAY),
+            touch(dir.path(), "yeet-runner.2026-11-15.log", 22 * DAY),
         ];
-        let current = touch(
-            dir.path(),
-            "gh-jit-orchestrator.2026-12-07.log",
-            Duration::ZERO,
-        );
+        let current = touch(dir.path(), "yeet-runner.2026-12-07.log", Duration::ZERO);
 
         assert_eq!(purge_old_logs(dir.path(), retention(7)).unwrap(), 2);
         assert!(old.iter().all(|p| !p.exists()));
@@ -192,18 +184,18 @@ mod tests {
 
     #[test]
     fn recognizes_only_rotated_log_files() {
-        assert!(is_log_file("gh-jit-orchestrator.2026-12-07.log"));
-        assert!(!is_log_file("gh-jit-orchestrator.log.bak"));
-        assert!(!is_log_file("gh-jit-orchestrator-other.2026-12-07.log"));
+        assert!(is_log_file("yeet-runner.2026-12-07.log"));
+        assert!(!is_log_file("yeet-runner.log.bak"));
+        assert!(!is_log_file("yeet-runner-other.2026-12-07.log"));
         assert!(!is_log_file("notes.log"));
-        assert!(!is_log_file("gh-jit-orchestrator.backup.log"));
-        assert!(!is_log_file("gh-jit-orchestrator.2026-02-31.log"));
+        assert!(!is_log_file("yeet-runner.backup.log"));
+        assert!(!is_log_file("yeet-runner.2026-02-31.log"));
     }
 
     #[test]
     fn appender_does_not_prune_unrelated_files() {
         let dir = tempfile::tempdir().unwrap();
-        let backup = touch(dir.path(), "gh-jit-orchestrator.backup.log", 30 * DAY);
+        let backup = touch(dir.path(), "yeet-runner.backup.log", 30 * DAY);
         let cfg = LogConfig {
             log_dir: dir.path().into(),
             log_retention_days: 1,

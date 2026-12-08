@@ -333,8 +333,8 @@ mod tests {
         let state = AppState {
             webhook_secret: SECRET.parse().unwrap(),
             profiles: vec![
-                profile("jit", "runner:default"),
-                profile("jit-rust", "runner:rust"),
+                profile("yeet", "runner:default"),
+                profile("yeet-rust", "runner:rust"),
             ],
             jobs: tx,
             store: Arc::new(JobStore::memory().unwrap()),
@@ -370,7 +370,7 @@ mod tests {
         let health = Arc::new(HealthState::new(Duration::from_secs(300)));
         let router = router(Arc::new(AppState {
             webhook_secret: SECRET.parse().unwrap(),
-            profiles: vec![profile("jit", "runner:default")],
+            profiles: vec![profile("yeet", "runner:default")],
             jobs: tx,
             store: Arc::new(JobStore::memory().unwrap()),
             health: Arc::clone(&health),
@@ -408,7 +408,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(live.status(), StatusCode::OK);
-        let payload = job_payload("queued", &["jit"]);
+        let payload = job_payload("queued", &["yeet"]);
         assert_eq!(
             post(
                 router.clone(),
@@ -467,9 +467,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_jit_job_is_dispatched() {
+    async fn queued_yeet_job_is_dispatched() {
         let (app, mut rx) = app();
-        let body = job_payload("queued", &["self-hosted", "jit"]);
+        let body = job_payload("queued", &["self-hosted", "yeet"]);
         let status = post(app, "workflow_job", &body, Some(sign(&body))).await;
 
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -478,7 +478,7 @@ mod tests {
             QueuedJob {
                 repo: "octo/repo".into(),
                 job_id: 42,
-                profile: profile("jit", "runner:default"),
+                profile: profile("yeet", "runner:default"),
             }
         );
     }
@@ -487,7 +487,7 @@ mod tests {
     async fn non_matching_jobs_are_ignored() {
         for body in [
             job_payload("queued", &["ubuntu-latest"]),
-            job_payload("completed", &["jit"]),
+            job_payload("completed", &["yeet"]),
         ] {
             let (app, mut rx) = app();
             let status = post(app, "workflow_job", &body, Some(sign(&body))).await;
@@ -499,18 +499,18 @@ mod tests {
     #[tokio::test]
     async fn selects_profile_case_insensitively_and_rejects_ambiguous_jobs() {
         let (router, mut rx) = app();
-        let body = job_payload("queued", &["self-hosted", "JIT-Rust"]);
+        let body = job_payload("queued", &["self-hosted", "YEET-Rust"]);
         assert_eq!(
             post(router, "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
         );
         assert_eq!(
             rx.try_recv().unwrap().profile,
-            profile("jit-rust", "runner:rust")
+            profile("yeet-rust", "runner:rust")
         );
 
         let (app, mut rx) = app();
-        let body = job_payload("queued", &["jit", "jit-rust"]);
+        let body = job_payload("queued", &["yeet", "yeet-rust"]);
         assert_eq!(
             post(app, "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
@@ -521,7 +521,7 @@ mod tests {
     #[tokio::test]
     async fn job_with_undeclared_label_is_not_dispatched() {
         let (app, mut rx) = app();
-        let body = job_payload("queued", &["jit", "gpu"]);
+        let body = job_payload("queued", &["yeet", "gpu"]);
         assert_eq!(
             post(app, "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
@@ -531,17 +531,17 @@ mod tests {
 
     #[tokio::test]
     async fn alias_selects_same_profile_and_distinct_profiles_remain_ambiguous() {
-        let mut default = profile("jit", "runner:default");
-        default.aliases.push("jit-prod".into());
+        let mut default = profile("yeet", "runner:default");
+        default.aliases.push("yeet-prod".into());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let router = router(Arc::new(AppState {
             webhook_secret: SECRET.parse().unwrap(),
-            profiles: vec![default.clone(), profile("jit-rust", "runner:rust")],
+            profiles: vec![default.clone(), profile("yeet-rust", "runner:rust")],
             jobs: tx,
             store: Arc::new(JobStore::memory().unwrap()),
             health: Arc::new(HealthState::new(Duration::from_secs(300))),
         }));
-        let body = job_payload("queued", &["JIT-PROD"]);
+        let body = job_payload("queued", &["YEET-PROD"]);
         assert_eq!(
             post(router.clone(), "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().profile, default);
         let body = serde_json::to_vec(&json!({
             "action": "queued",
-            "workflow_job": { "id": 43, "labels": ["jit", "JIT-PROD"] },
+            "workflow_job": { "id": 43, "labels": ["yeet", "YEET-PROD"] },
             "repository": { "full_name": "octo/repo" }
         }))
         .unwrap();
@@ -558,7 +558,7 @@ mod tests {
             StatusCode::ACCEPTED
         );
         assert_eq!(rx.try_recv().unwrap().profile, default);
-        let body = job_payload("queued", &["jit-prod", "jit-rust"]);
+        let body = job_payload("queued", &["yeet-prod", "yeet-rust"]);
         assert_eq!(
             post(router, "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
@@ -569,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_signature_is_rejected() {
         let (app, mut rx) = app();
-        let body = job_payload("queued", &["jit"]);
+        let body = job_payload("queued", &["yeet"]);
         let status = post(app, "workflow_job", &body, Some(sign(b"other"))).await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -579,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_and_out_of_order_events_do_not_enqueue_duplicate_jobs() {
         let (router, mut rx) = app();
-        let queued = job_payload("queued", &["jit"]);
+        let queued = job_payload("queued", &["yeet"]);
         assert_eq!(
             post(router.clone(), "workflow_job", &queued, Some(sign(&queued))).await,
             StatusCode::ACCEPTED
@@ -590,7 +590,7 @@ mod tests {
         );
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
-        let completed = job_payload("completed", &["jit"]);
+        let completed = job_payload("completed", &["yeet"]);
         assert_eq!(
             post(
                 router.clone(),

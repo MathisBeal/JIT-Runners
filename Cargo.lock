@@ -642,37 +642,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gh-jit-orchestrator"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "axum",
- "bollard",
- "chrono",
- "clap",
- "croner",
- "docker-image-reference",
- "futures-util",
- "hex",
- "hmac",
- "jsonwebtoken",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "toml",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2694,6 +2663,37 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "yeet-runner"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bollard",
+ "chrono",
+ "clap",
+ "croner",
+ "docker-image-reference",
+ "futures-util",
+ "hex",
+ "hmac",
+ "jsonwebtoken",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "yoke"

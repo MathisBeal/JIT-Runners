@@ -146,7 +146,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     info!(
         addr = %cfg.bind_addr,
         max_runners = cfg.runner.max_concurrent_runners,
-        "Orchestrateur JIT en écoute"
+        "YEET Runner en écoute"
     );
 
     tokio::select! {

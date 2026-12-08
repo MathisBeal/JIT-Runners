@@ -478,13 +478,13 @@ mod tests {
                     json!({"total_count": 0, "workflow_runs": []})
                 }
                 "/repos/org/overflow/actions/runs/5/jobs" => json!({
-                    "jobs": [{"id": 99, "status": "queued", "labels": ["jit"]}]
+                    "jobs": [{"id": 99, "status": "queued", "labels": ["yeet"]}]
                 }),
                 path if path.starts_with("/repos/org/repo/actions/runs/") => json!({
                     "jobs": if path.ends_with("/100/jobs") && !second {
-                        (0..100).map(|i| json!({"id": i, "status": "completed", "labels": ["jit"]})).collect::<Vec<_>>()
+                        (0..100).map(|i| json!({"id": i, "status": "completed", "labels": ["yeet"]})).collect::<Vec<_>>()
                     } else if path.ends_with("/100/jobs") {
-                        vec![json!({"id": 42, "status": "queued", "labels": ["jit"]})]
+                        vec![json!({"id": 42, "status": "queued", "labels": ["yeet"]})]
                     } else { vec![] }
                 }),
                 "/repos/org/repo/actions/runners" if !second => json!({
@@ -522,7 +522,7 @@ mod tests {
         let jobs = github.queued_jobs("org/repo").await.unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_id, 42);
-        assert_eq!(jobs[0].labels, ["jit"]);
+        assert_eq!(jobs[0].labels, ["yeet"]);
         let overflow = github.queued_jobs("org/overflow").await.unwrap();
         assert_eq!(overflow.len(), 1);
         assert_eq!(overflow[0].job_id, 99);

@@ -215,7 +215,7 @@ impl JobStore {
     }
 
     pub fn enqueue(&self, job: &QueuedJob) -> Result<bool> {
-        let runner_name = format!("jit-{}-{}", job.job_id, Uuid::new_v4().simple());
+        let runner_name = new_runner_name();
         let connection = self.connection.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
         let inserted = connection.execute(
             "INSERT OR IGNORE INTO jobs (repo, job_id, profile, runner_name)
@@ -285,7 +285,7 @@ impl JobStore {
             ],
         )?;
         anyhow::ensure!(inserted == 1, "Tentative incertaine absente de la base");
-        let name = format!("jit-{}-{}", job.job_id, Uuid::new_v4().simple());
+        let name = new_runner_name();
         transaction.execute(
             "UPDATE jobs SET runner_name = ?3, runner_id = NULL, provisioning_since = NULL,
              container_since = NULL WHERE repo = ?1 AND job_id = ?2",
@@ -410,6 +410,10 @@ impl JobStore {
     }
 }
 
+fn new_runner_name() -> String {
+    format!("yeet-runner-{}", Uuid::new_v4().simple())
+}
+
 fn read_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredJob> {
     fn id(value: String, column: usize) -> rusqlite::Result<u64> {
         value.parse().map_err(|error| {
@@ -443,7 +447,7 @@ mod tests {
             repo: "octo/repo".into(),
             job_id: 42,
             profile: RunnerProfile {
-                label: "jit".into(),
+                label: "yeet".into(),
                 ..Default::default()
             },
         }

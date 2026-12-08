@@ -20,7 +20,7 @@ use crate::config::Config;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Orchestrateur de runners GitHub Actions éphémères (JIT)"
+    about = "YEET Runner - orchestrateur de runners GitHub Actions éphémères (JIT)"
 )]
 struct Cli {
     /// Chemin du fichier TOML (désactiver le tmpfs avec runners.work_tmpfs_size = "0")

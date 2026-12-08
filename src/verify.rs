@@ -13,7 +13,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         .runner
         .profiles()
         .context("Configuration des profils invalide")?;
-    info!("Vérification de l'environnement gh-jit-orchestrator");
+    info!("Vérification de l'environnement yeet-runner");
     info!(
         app_id = cfg.github_app_id,
         installation_id = cfg.github_installation_id,

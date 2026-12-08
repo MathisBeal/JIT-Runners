@@ -50,7 +50,7 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            log_dir: "/var/log/gh-jit-orchestrator".into(),
+            log_dir: "/var/log/yeet-runner".into(),
             log_retention_days: 7,
             log_level: "info".into(),
         }
@@ -365,7 +365,7 @@ struct QueueFile {
 impl Default for QueueFile {
     fn default() -> Self {
         Self {
-            database_path: "/var/lib/gh-jit-orchestrator/jobs.sqlite3".into(),
+            database_path: "/var/lib/yeet-runner/jobs.sqlite3".into(),
             reconcile_minutes: 5,
         }
     }
@@ -392,7 +392,7 @@ struct GitHubFile {
 }
 
 fn default_private_key_path() -> PathBuf {
-    "/opt/github-orchestrator/private-key.pem".into()
+    "/opt/yeet-runner/private-key.pem".into()
 }
 
 fn default_github_api_url() -> String {
@@ -592,9 +592,9 @@ mod tests {
 webhook_secret = "a-secret"
 app_id = "123"
 installation_id = 42
-[profiles.jit]
+[profiles.yeet]
 image = "runner:latest"
-[profiles.jit-rust]
+[profiles.yeet-rust]
 image = "runner:rust"
 "#;
 
@@ -606,11 +606,8 @@ image = "runner:rust"
         assert_eq!(config.log.log_retention_days, 7);
         assert_eq!(format!("{:?}", config.app.webhook_secret), "Secret(***)");
         let example = Config::parse(include_str!("../config.example.toml")).unwrap();
-        assert_eq!(example.app.runner.profiles().unwrap()[0].label, "jit");
-        assert_eq!(
-            example.log.log_dir,
-            PathBuf::from("/var/log/gh-jit-orchestrator")
-        );
+        assert_eq!(example.app.runner.profiles().unwrap()[0].label, "yeet");
+        assert_eq!(example.log.log_dir, PathBuf::from("/var/log/yeet-runner"));
     }
 
     #[test]
@@ -619,7 +616,7 @@ image = "runner:rust"
             "{VALID}\n[server]\nbind_addr = '127.0.0.1:8080'\n\
              [runners]\nmax_concurrent = 3\ngroup_id = 4\nmemory_mb = 8192\n\
              work_tmpfs_size = '4G'\ntimeout_minutes = 15\n\
-             [logs]\ndirectory = '/tmp/jit-logs'\nretention_days = 4\nlevel = 'debug'\n"
+             [logs]\ndirectory = '/tmp/yeet-logs'\nretention_days = 4\nlevel = 'debug'\n"
         );
         let cfg = Config::parse(&contents).unwrap();
         assert_eq!(cfg.app.bind_addr.port(), 8080);
@@ -628,7 +625,7 @@ image = "runner:rust"
         assert_eq!(cfg.app.runner.memory_bytes(), 8192 * 1024 * 1024);
         assert_eq!(cfg.app.runner.runner_work_tmpfs_size, "4G");
         assert_eq!(cfg.app.runner.timeout(), Duration::from_secs(900));
-        assert_eq!(cfg.log.log_dir, PathBuf::from("/tmp/jit-logs"));
+        assert_eq!(cfg.log.log_dir, PathBuf::from("/tmp/yeet-logs"));
         assert_eq!(cfg.log.log_retention_days, 4);
         assert_eq!(cfg.log.log_level, "debug");
     }
@@ -738,7 +735,7 @@ image = "runner:rust"
         }
         assert_eq!(
             LogConfig::default().log_dir,
-            PathBuf::from("/var/log/gh-jit-orchestrator")
+            PathBuf::from("/var/log/yeet-runner")
         );
     }
 
@@ -802,8 +799,8 @@ image = "runner:rust"
     #[test]
     fn rejects_invalid_profiles_and_limits() {
         for invalid in [
-            VALID.replace("[profiles.jit-rust]", "[profiles.JIT]"),
-            VALID.replace("[profiles.jit-rust]", "[profiles.linux]"),
+            VALID.replace("[profiles.yeet-rust]", "[profiles.YEET]"),
+            VALID.replace("[profiles.yeet-rust]", "[profiles.linux]"),
             VALID.replace("runner:rust", ""),
             format!("{VALID}\n[runners]\nmax_concurrent = 0\n"),
             format!("{VALID}\n[runners]\nmemory_mb = 9223372036854775807\n"),
@@ -827,23 +824,26 @@ image = "runner:rust"
     fn validates_aliases_and_cron_across_profiles() {
         let valid = VALID.replace(
             "image = \"runner:latest\"",
-            "image = \"runner:latest\"\naliases = [\"jit-prod\"]\nrefresh_cron = \"0 5 * * 1\"",
+            "image = \"runner:latest\"\naliases = [\"yeet-prod\"]\nrefresh_cron = \"0 5 * * 1\"",
         );
         let cfg = Config::parse(&valid).unwrap();
         let profile = cfg.app.runner.profiles().unwrap().remove(0);
         assert_eq!(
             cfg.app.runner.labels_for(&profile),
-            ["self-hosted", "linux", "jit", "jit-prod"]
+            ["self-hosted", "linux", "yeet", "yeet-prod"]
         );
         for invalid in [
-            valid.replace("jit-prod", "JIT"),
-            valid.replace("jit-prod", "JIT-RUST"),
-            valid.replace("jit-prod", "LINUX"),
-            valid.replace("jit-prod", ""),
-            valid.replace("aliases = [\"jit-prod\"]", "aliases = [\"same\", \"SAME\"]"),
+            valid.replace("yeet-prod", "YEET"),
+            valid.replace("yeet-prod", "YEET-RUST"),
+            valid.replace("yeet-prod", "LINUX"),
+            valid.replace("yeet-prod", ""),
+            valid.replace(
+                "aliases = [\"yeet-prod\"]",
+                "aliases = [\"same\", \"SAME\"]",
+            ),
             valid.replace(
                 "image = \"runner:rust\"",
-                "image = \"runner:rust\"\naliases = [\"JIT-PROD\"]",
+                "image = \"runner:rust\"\naliases = [\"YEET-PROD\"]",
             ),
             valid.replace("0 5 * * 1", "invalid"),
             valid.replace("0 5 * * 1", "0 0 5 * * 1"),
@@ -867,7 +867,7 @@ image = "runner:rust"
         let shared = VALID.replace("runner:rust", "runner:latest");
         let error = Config::parse(&shared).err().unwrap().to_string();
         assert!(error.contains("runner:latest"));
-        assert!(error.contains("jit") && error.contains("jit-rust"));
+        assert!(error.contains("yeet") && error.contains("yeet-rust"));
         assert!(error.contains("alias"));
 
         let scheduled = shared.replace(

@@ -1,9 +1,9 @@
 [package]
-name = "gh-jit-orchestrator"
+name = "yeet-runner"
 version = "0.2.0"
 edition = "2024"
-description = "Orchestrateur de runners GitHub Actions éphémères (JIT) dans des conteneurs Docker"
-repository = "https://github.com/MathisBeal/JIT-Runners"
+description = "YEET Runner - orchestrateur de runners GitHub Actions éphémères (JIT)"
+repository = "https://github.com/MathisBeal/YEET-Runner"
 publish = false
 
 [dependencies]

@@ -3,14 +3,14 @@
 webhook_secret = "change-me"
 app_id = "123456"
 installation_id = 12345678
-private_key_path = "/opt/github-orchestrator/private-key.pem"
+private_key_path = "/opt/yeet-runner/private-key.pem"
 api_url = "https://api.github.com"
 
 [server]
 bind_addr = "127.0.0.1:8000"
 
 [queue]
-database_path = "/var/lib/gh-jit-orchestrator/jobs.sqlite3"
+database_path = "/var/lib/yeet-runner/jobs.sqlite3"
 reconcile_minutes = 5
 
 [runners]
@@ -20,12 +20,12 @@ memory_mb = 4096
 work_tmpfs_size = "2G" # "0" désactive le tmpfs et utilise le stockage Docker
 timeout_minutes = 360
 
-[profiles.jit]
+[profiles.yeet]
 image = "ghcr.io/actions/actions-runner:latest"
-# aliases = ["jit-prod"]
+# aliases = ["yeet-prod"]
 # refresh_cron = "0 3 * * *" # Chaque jour à 03:00 UTC
 
-# [profiles.jit-rust]
+# [profiles.yeet-rust]
 # image = "ghcr.io/example/runner-rust:stable"
 # max_concurrent = 1
 # memory_mb = 8192
@@ -33,6 +33,6 @@ image = "ghcr.io/actions/actions-runner:latest"
 # exclusive = false
 
 [logs]
-directory = "/var/log/gh-jit-orchestrator"
+directory = "/var/log/yeet-runner"
 retention_days = 7
 level = "info"

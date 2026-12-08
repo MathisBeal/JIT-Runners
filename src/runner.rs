@@ -18,15 +18,15 @@ use crate::{
     queue::JobStore,
 };
 
-const MANAGED_LABEL: &str = "io.github.gh-jit-orchestrator.managed";
-const JOB_ID_LABEL: &str = "io.github.gh-jit-orchestrator.job-id";
-const REPO_LABEL: &str = "io.github.gh-jit-orchestrator.repository";
-const PROFILE_LABEL: &str = "io.github.gh-jit-orchestrator.profile";
-const IMAGE_LABEL: &str = "io.github.gh-jit-orchestrator.image";
-const EXCLUSIVE_LABEL: &str = "io.github.gh-jit-orchestrator.exclusive";
-const RUNNER_ID_LABEL: &str = "io.github.gh-jit-orchestrator.runner-id";
-const DEADLINE_LABEL: &str = "io.github.gh-jit-orchestrator.deadline";
-const ATTEMPT_LABEL: &str = "io.github.gh-jit-orchestrator.attempt";
+const MANAGED_LABEL: &str = "io.github.yeet-runner.managed";
+const JOB_ID_LABEL: &str = "io.github.yeet-runner.job-id";
+const REPO_LABEL: &str = "io.github.yeet-runner.repository";
+const PROFILE_LABEL: &str = "io.github.yeet-runner.profile";
+const IMAGE_LABEL: &str = "io.github.yeet-runner.image";
+const EXCLUSIVE_LABEL: &str = "io.github.yeet-runner.exclusive";
+const RUNNER_ID_LABEL: &str = "io.github.yeet-runner.runner-id";
+const DEADLINE_LABEL: &str = "io.github.yeet-runner.deadline";
+const ATTEMPT_LABEL: &str = "io.github.yeet-runner.attempt";
 const UNCERTAIN_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 /// Job GitHub Actions en attente d'un runner.
@@ -978,15 +978,13 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             store.set_runner_id(&job.repo, job.job_id, None)?;
             return Ok(());
         }
-        let mut spec = self.container_spec(
+        let spec = self.container_spec(
             job,
+            runner_name,
             jit.encoded_jit_config,
             jit.runner_id,
             deadline.timestamp(),
         );
-        spec.name = format!("gh-{runner_name}");
-        spec.labels
-            .insert(ATTEMPT_LABEL.into(), runner_name.to_owned());
         store.set_container_since(&job.repo, job.job_id, Some(Utc::now().timestamp()))?;
         let id = match self.runtime.create_and_start(&spec).await {
             Ok(id) => id,
@@ -1060,7 +1058,7 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             };
             let store = JobStore::memory().expect("stockage de test");
             store.enqueue(&job).expect("enregistrement du job");
-            let runner_name = format!("runner-{}", job.job_id);
+            let runner_name = format!("yeet-runner-{}", job.job_id);
             store
                 .set_provisioning(&job.repo, job.job_id, Some(Utc::now().timestamp()))
                 .expect("enregistrement de l'intention");
@@ -1082,12 +1080,13 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     fn container_spec(
         &self,
         job: &QueuedJob,
+        runner_name: &str,
         jit_config: String,
         runner_id: u64,
         deadline: i64,
     ) -> ContainerSpec {
         ContainerSpec {
-            name: format!("gh-runner-{}", job.job_id),
+            name: runner_name.to_owned(),
             image: job.profile.image.clone(),
             cmd: vec!["./run.sh".into(), "--jitconfig".into(), jit_config],
             labels: HashMap::from([
@@ -1099,6 +1098,7 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 (EXCLUSIVE_LABEL.into(), job.profile.exclusive.to_string()),
                 (RUNNER_ID_LABEL.into(), runner_id.to_string()),
                 (DEADLINE_LABEL.into(), deadline.to_string()),
+                (ATTEMPT_LABEL.into(), runner_name.to_owned()),
             ]),
             memory_bytes: self.cfg.profile_memory_bytes(&job.profile),
             work_tmpfs_size: self
@@ -1365,7 +1365,7 @@ mod tests {
                     .unwrap()
                     .get(&job_id)
                     .cloned()
-                    .unwrap_or_else(|| vec!["jit".into()]),
+                    .unwrap_or_else(|| vec!["yeet".into()]),
             })
         }
         async fn find_runner(&self, _repo: &str, name: &str) -> Result<Option<RegisteredRunner>> {
@@ -1381,8 +1381,7 @@ mod tests {
         ) -> Result<JitConfig, JitConfigError> {
             self.labels.lock().unwrap().push(labels.to_vec());
             if let Some(job_id) = runner_name
-                .strip_prefix("jit-")
-                .or_else(|| runner_name.strip_prefix("runner-"))
+                .strip_prefix("yeet-runner-")
                 .and_then(|name| name.split('-').next())
                 .and_then(|id| id.parse().ok())
             {
@@ -1415,7 +1414,7 @@ mod tests {
             repo: "octo/repo".into(),
             job_id,
             profile: RunnerProfile {
-                label: "jit".into(),
+                label: "yeet".into(),
                 image: "runner:test".into(),
                 ..Default::default()
             },
@@ -1426,7 +1425,7 @@ mod tests {
         RunnerConfig {
             max_concurrent_runners,
             runner_images: vec![RunnerProfile {
-                label: "jit".into(),
+                label: "yeet".into(),
                 image: "runner:test".into(),
                 ..Default::default()
             }],
@@ -1493,10 +1492,10 @@ mod tests {
             tokio::spawn(async move { mgr.process_stored_job_once(&store, "octo/repo", 42).await })
         };
         until(|| !runtime.started().is_empty()).await;
-        assert_eq!(
-            store.get("octo/repo", 42).unwrap().unwrap().runner_id,
-            Some(7)
-        );
+        let entry = store.get("octo/repo", 42).unwrap().unwrap();
+        assert!(entry.runner_name.starts_with("yeet-runner-"));
+        assert_eq!(runtime.started()[0], entry.runner_name);
+        assert_eq!(entry.runner_id, Some(7));
         runtime.finish(&runtime.started()[0], 0);
         assert!(!task.await.unwrap().unwrap());
         assert_eq!(store.get("octo/repo", 42).unwrap().unwrap().runner_id, None);
@@ -1777,7 +1776,7 @@ mod tests {
         until(|| !runtime.started().is_empty()).await;
 
         let spec = runtime.started.lock().unwrap()[0].clone();
-        assert_eq!(spec.name, "gh-runner-42");
+        assert_eq!(spec.name, "yeet-runner-42");
         assert_eq!(spec.image, "runner:test");
         assert_eq!(spec.cmd, ["./run.sh", "--jitconfig", "cfg-7"]);
         assert_eq!(spec.labels[JOB_ID_LABEL], "42");
@@ -1785,9 +1784,9 @@ mod tests {
         assert_eq!(spec.memory_bytes, 512 * 1024 * 1024);
         assert_eq!(runtime.removed(), Vec::<String>::new());
 
-        runtime.finish("gh-runner-42", 0);
+        runtime.finish("yeet-runner-42", 0);
         task.await.unwrap();
-        assert_eq!(runtime.removed(), ["gh-runner-42"]);
+        assert_eq!(runtime.removed(), ["yeet-runner-42"]);
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
@@ -1799,7 +1798,7 @@ mod tests {
         cfg.runner_work_tmpfs_size = "0".into();
         let profiles = cfg.profiles().unwrap();
         let mgr = Arc::new(RunnerManager::new(runtime.clone(), registry, cfg, profiles));
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         mgr.run_job(job(1)).await;
         assert_eq!(runtime.started.lock().unwrap()[0].work_tmpfs_size, None);
     }
@@ -1810,10 +1809,10 @@ mod tests {
         let registry = MockRegistry::with(vec![jit(7)]);
         let mgr = manager(&runtime, &registry, 1);
 
-        runtime.finish("gh-runner-1", 1);
+        runtime.finish("yeet-runner-1", 1);
         mgr.run_job(job(1)).await;
 
-        assert_eq!(runtime.removed(), ["gh-runner-1"]);
+        assert_eq!(runtime.removed(), ["yeet-runner-1"]);
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
@@ -1828,7 +1827,7 @@ mod tests {
 
         mgr.run_job(job(1)).await;
 
-        assert_eq!(runtime.removed(), ["gh-runner-1"]);
+        assert_eq!(runtime.removed(), ["yeet-runner-1"]);
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
@@ -1902,7 +1901,7 @@ mod tests {
         // Le conteneur ne se termine jamais : le temps (virtuel) avance jusqu'au timeout.
         mgr.run_job(job(1)).await;
 
-        assert_eq!(runtime.removed(), ["gh-runner-1"]);
+        assert_eq!(runtime.removed(), ["yeet-runner-1"]);
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
@@ -1960,11 +1959,11 @@ mod tests {
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1"]);
 
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         until(|| runtime.started().len() == 2).await;
-        assert_eq!(runtime.started(), ["gh-runner-1", "gh-runner-2"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1", "yeet-runner-2"]);
     }
 
     #[tokio::test]
@@ -2040,12 +2039,12 @@ mod tests {
         let mut cfg = config(1);
         cfg.runner_images = vec![
             RunnerProfile {
-                label: "jit".into(),
+                label: "yeet".into(),
                 image: "runner:default".into(),
                 ..Default::default()
             },
             RunnerProfile {
-                label: "jit-rust".into(),
+                label: "yeet-rust".into(),
                 image: "runner:rust".into(),
                 aliases: vec!["rust-build".into()],
                 ..Default::default()
@@ -2066,19 +2065,19 @@ mod tests {
 
         let mut rust_job = job(1);
         rust_job.profile = RunnerProfile {
-            label: "jit-rust".into(),
+            label: "yeet-rust".into(),
             image: "runner:rust".into(),
             aliases: vec!["rust-build".into()],
             ..Default::default()
         };
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         manager.run_job(rust_job).await;
         let specs = runtime.started.lock().unwrap();
         assert_eq!(specs[0].image, "runner:rust");
-        assert_eq!(specs[0].labels[PROFILE_LABEL], "jit-rust");
+        assert_eq!(specs[0].labels[PROFILE_LABEL], "yeet-rust");
         assert_eq!(
             *registry.labels.lock().unwrap(),
-            [vec!["self-hosted", "linux", "jit-rust", "rust-build"]]
+            [vec!["self-hosted", "linux", "yeet-rust", "rust-build"]]
         );
     }
 
@@ -2104,16 +2103,16 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(runtime.pulled.lock().unwrap().is_empty());
-        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1"]);
 
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         first.await.unwrap();
         until(|| !runtime.pulled.lock().unwrap().is_empty()).await;
-        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1"]);
         gate.add_permits(1);
         refreshing.await.unwrap().unwrap();
         until(|| runtime.started().len() == 2).await;
-        runtime.finish("gh-runner-2", 0);
+        runtime.finish("yeet-runner-2", 0);
         second.await.unwrap();
     }
 
@@ -2212,14 +2211,14 @@ mod tests {
         };
         let third = tokio::spawn(Arc::clone(&mgr).run_job(other));
         until(|| runtime.started().len() == 2).await;
-        assert!(runtime.started().contains(&"gh-runner-3".to_owned()));
-        runtime.finish("gh-runner-3", 0);
+        assert!(runtime.started().contains(&"yeet-runner-3".to_owned()));
+        runtime.finish("yeet-runner-3", 0);
         third.await.unwrap();
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         first.await.unwrap();
         refreshing.await.unwrap().unwrap();
         until(|| runtime.started().len() == 3).await;
-        runtime.finish("gh-runner-2", 0);
+        runtime.finish("yeet-runner-2", 0);
         second.await.unwrap();
     }
 
@@ -2232,9 +2231,9 @@ mod tests {
         let registry = MockRegistry::with(vec![jit(1)]);
         let mgr = manager(&runtime, &registry, 1);
         assert!(mgr.refresh_image_when_idle("runner:test").await.is_err());
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         mgr.run_job(job(1)).await;
-        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1"]);
     }
 
     #[tokio::test]
@@ -2275,7 +2274,7 @@ mod tests {
         gate.add_permits(1);
         refreshing.await.unwrap().unwrap();
         until(|| runtime.started().len() == 1).await;
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         runner.await.unwrap();
     }
 
@@ -2310,7 +2309,7 @@ mod tests {
         let second = tokio::spawn(Arc::clone(&mgr).run_job(second_job));
         let other = tokio::spawn(Arc::clone(&mgr).run_job(other_job));
         until(|| runtime.started().len() == 2).await;
-        assert_eq!(runtime.started(), ["gh-runner-1", "gh-runner-3"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1", "yeet-runner-3"]);
         {
             let specs = runtime.started.lock().unwrap();
             assert_eq!(specs[0].memory_bytes, 1024 * 1024 * 1024);
@@ -2318,11 +2317,11 @@ mod tests {
             assert_eq!(specs[1].memory_bytes, 512 * 1024 * 1024);
             assert_eq!(specs[1].work_tmpfs_size.as_deref(), Some("1G"));
         }
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         first.await.unwrap();
         until(|| runtime.started().len() == 3).await;
-        runtime.finish("gh-runner-2", 0);
-        runtime.finish("gh-runner-3", 0);
+        runtime.finish("yeet-runner-2", 0);
+        runtime.finish("yeet-runner-3", 0);
         second.await.unwrap();
         other.await.unwrap();
     }
@@ -2353,19 +2352,19 @@ mod tests {
         until(|| mgr.admission.state.lock().unwrap().waiting_exclusive == 1).await;
         let other = tokio::spawn(Arc::clone(&mgr).run_job(job(3)));
         tokio::task::yield_now().await;
-        assert_eq!(runtime.started(), ["gh-runner-1"]);
-        runtime.finish("gh-runner-1", 0);
+        assert_eq!(runtime.started(), ["yeet-runner-1"]);
+        runtime.finish("yeet-runner-1", 0);
         first.await.unwrap();
         until(|| runtime.started().len() == 2).await;
-        assert_eq!(runtime.started(), ["gh-runner-1", "gh-runner-2"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1", "yeet-runner-2"]);
         assert_eq!(
             runtime.started.lock().unwrap()[1].labels[EXCLUSIVE_LABEL],
             "true"
         );
-        runtime.finish("gh-runner-2", 0);
+        runtime.finish("yeet-runner-2", 0);
         heavy.await.unwrap();
         until(|| runtime.started().len() == 3).await;
-        runtime.finish("gh-runner-3", 0);
+        runtime.finish("yeet-runner-3", 0);
         other.await.unwrap();
     }
 
@@ -2395,7 +2394,7 @@ mod tests {
             .into_iter()
             .map(|id| ContainerInfo {
                 id: id.into(),
-                labels: HashMap::from([(PROFILE_LABEL.into(), "jit".into())]),
+                labels: HashMap::from([(PROFILE_LABEL.into(), "yeet".into())]),
                 image: Some("runner:test".into()),
                 image_id: Some("runner:test".into()),
                 running: true,
@@ -2418,7 +2417,7 @@ mod tests {
             supervisor.await.unwrap();
         }
         until(|| runtime.started().len() == 1).await;
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         runner.await.unwrap();
     }
 
@@ -2427,7 +2426,7 @@ mod tests {
         let runtime = Arc::new(MockRuntime {
             existing: vec![ContainerInfo {
                 id: "old".into(),
-                labels: HashMap::from([(PROFILE_LABEL.into(), "jit".into())]),
+                labels: HashMap::from([(PROFILE_LABEL.into(), "yeet".into())]),
                 image: Some("runner:test".into()),
                 image_id: Some("runner:test".into()),
                 running: true,
@@ -2457,14 +2456,14 @@ mod tests {
         let same = tokio::spawn(Arc::clone(&mgr).run_job(same_job));
         let other = tokio::spawn(Arc::clone(&mgr).run_job(other_job));
         until(|| runtime.started().len() == 1).await;
-        assert_eq!(runtime.started(), ["gh-runner-2"]);
+        assert_eq!(runtime.started(), ["yeet-runner-2"]);
         runtime.finish("old", 0);
         for supervisor in supervisors {
             supervisor.await.unwrap();
         }
         until(|| runtime.started().len() == 2).await;
-        runtime.finish("gh-runner-1", 0);
-        runtime.finish("gh-runner-2", 0);
+        runtime.finish("yeet-runner-1", 0);
+        runtime.finish("yeet-runner-2", 0);
         same.await.unwrap();
         other.await.unwrap();
     }
@@ -2475,7 +2474,7 @@ mod tests {
             existing: vec![ContainerInfo {
                 id: "exclusive-old".into(),
                 labels: HashMap::from([
-                    (PROFILE_LABEL.into(), "jit".into()),
+                    (PROFILE_LABEL.into(), "yeet".into()),
                     (EXCLUSIVE_LABEL.into(), "true".into()),
                 ]),
                 image: Some("runner:test".into()),
@@ -2495,7 +2494,7 @@ mod tests {
             supervisor.await.unwrap();
         }
         until(|| runtime.started().len() == 1).await;
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         runner.await.unwrap();
     }
 
@@ -2524,17 +2523,17 @@ mod tests {
         first_job.profile = profiles[0].clone();
         let first = tokio::spawn(Arc::clone(&mgr).run_job(first_job));
         until(|| runtime.started().len() == 1).await;
-        runtime.finish("gh-runner-1", 0);
+        runtime.finish("yeet-runner-1", 0);
         until(|| *runtime.remove_attempts.lock().unwrap() == 1).await;
         let mut second_job = job(2);
         second_job.profile = profiles[1].clone();
         let second = tokio::spawn(Arc::clone(&mgr).run_job(second_job));
         tokio::task::yield_now().await;
-        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        assert_eq!(runtime.started(), ["yeet-runner-1"]);
         tokio::time::advance(Duration::from_secs(10)).await;
         first.await.unwrap();
         until(|| runtime.started().len() == 2).await;
-        runtime.finish("gh-runner-2", 0);
+        runtime.finish("yeet-runner-2", 0);
         second.await.unwrap();
     }
 }

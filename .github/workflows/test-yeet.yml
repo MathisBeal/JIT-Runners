@@ -1,9 +1,9 @@
-name: Test JIT Ephemeral Runner
+name: Test YEET Runner
 on: [workflow_dispatch]
 
 jobs:
   test-isolation:
-    runs-on: [self-hosted, linux, jit]
+    runs-on: [self-hosted, linux, yeet]
     steps:
       - name: Vérifier l'isolation et le système
         run: |
