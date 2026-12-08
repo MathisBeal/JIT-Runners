@@ -14,13 +14,16 @@ use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, error, info, warn};
 
-use crate::{config::Secret, runner::QueuedJob};
+use crate::{
+    config::{RunnerProfile, Secret},
+    runner::QueuedJob,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub struct AppState {
     pub webhook_secret: Secret,
-    pub job_label: String,
+    pub profiles: Vec<RunnerProfile>,
     pub jobs: mpsc::UnboundedSender<QueuedJob>,
 }
 
@@ -84,12 +87,30 @@ struct Repository {
 }
 
 impl WorkflowJobEvent {
-    fn into_queued_job(self, job_label: &str) -> Option<QueuedJob> {
-        (self.action == "queued" && self.workflow_job.labels.iter().any(|l| l == job_label))
-            .then_some(QueuedJob {
-                repo: self.repository.full_name,
-                job_id: self.workflow_job.id,
-            })
+    fn into_queued_job(self, profiles: &[RunnerProfile]) -> Option<QueuedJob> {
+        if self.action != "queued" {
+            return None;
+        }
+        let mut matches = profiles.iter().filter(|profile| {
+            self.workflow_job
+                .labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case(&profile.label))
+        });
+        let profile = matches.next()?;
+        if matches.next().is_some() {
+            warn!(
+                job_id = self.workflow_job.id,
+                repo = %self.repository.full_name,
+                "Job ignoré : plusieurs profils de runner demandés"
+            );
+            return None;
+        }
+        Some(QueuedJob {
+            repo: self.repository.full_name,
+            job_id: self.workflow_job.id,
+            profile: profile.clone(),
+        })
     }
 }
 
@@ -133,11 +154,11 @@ async fn webhook(
         }
     };
 
-    let Some(job) = event.into_queued_job(&state.job_label) else {
+    let Some(job) = event.into_queued_job(&state.profiles) else {
         return (StatusCode::ACCEPTED, "ignored_job");
     };
 
-    info!(delivery, job_id = job.job_id, repo = %job.repo, "Job reçu, mise en file d'attente");
+    info!(delivery, job_id = job.job_id, repo = %job.repo, profile = %job.profile.label, "Job reçu, mise en file d'attente");
     if state.jobs.send(job).is_err() {
         error!(delivery, "File des jobs fermée, job non traité");
         return (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
@@ -170,7 +191,10 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let state = AppState {
             webhook_secret: SECRET.parse().unwrap(),
-            job_label: "jit".into(),
+            profiles: vec![
+                "jit=runner:default".parse().unwrap(),
+                "jit-rust=runner:rust".parse().unwrap(),
+            ],
             jobs: tx,
         };
         (router(Arc::new(state)), rx)
@@ -234,7 +258,8 @@ mod tests {
             rx.try_recv().unwrap(),
             QueuedJob {
                 repo: "octo/repo".into(),
-                job_id: 42
+                job_id: 42,
+                profile: "jit=runner:default".parse().unwrap(),
             }
         );
     }
@@ -250,6 +275,28 @@ mod tests {
             assert_eq!(status, StatusCode::ACCEPTED);
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn selects_profile_case_insensitively_and_rejects_ambiguous_jobs() {
+        let (router, mut rx) = app();
+        let body = job_payload("queued", &["self-hosted", "JIT-Rust"]);
+        assert_eq!(
+            post(router, "workflow_job", &body, Some(sign(&body))).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().profile,
+            "jit-rust=runner:rust".parse().unwrap()
+        );
+
+        let (app, mut rx) = app();
+        let body = job_payload("queued", &["jit", "jit-rust"]);
+        assert_eq!(
+            post(app, "workflow_job", &body, Some(sign(&body))).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

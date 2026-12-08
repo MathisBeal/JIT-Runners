@@ -52,7 +52,8 @@ courant, ou en argument (`gh-jit-orchestrator serve --help`). Voir [`.env.exampl
 | `MAX_CONCURRENT_RUNNERS` | `2` | Runners simultanés maximum |
 | `RUNNER_IMAGE` | `ghcr.io/actions/actions-runner:latest` | Image du runner (téléchargée au démarrage si absente) |
 | `JOB_LABEL` | `jit` | Label de job déclenchant un runner |
-| `RUNNER_LABELS` | `self-hosted,linux,jit` | Labels des runners créés |
+| `RUNNER_IMAGES` | *(non défini)* | Profils `label=image` séparés par des virgules ; remplace `JOB_LABEL` et `RUNNER_IMAGE` pour la sélection |
+| `RUNNER_LABELS` | `self-hosted,linux,jit` | Labels des runners en mode image unique ; ignoré si `RUNNER_IMAGES` est défini |
 | `RUNNER_GROUP_ID` | `1` | Groupe de runners |
 | `RUNNER_MEMORY_MB` | `4096` | Limite mémoire d'un runner |
 | `RUNNER_WORK_TMPFS_SIZE` | `2G` | Taille du tmpfs de travail |
@@ -85,6 +86,31 @@ gh-jit-orchestrator serve
 ```
 
 Exemple de workflow ciblant ces runners : [`.github/workflows/test-jit.yml`](.github/workflows/test-jit.yml).
+
+### Plusieurs images de runner
+
+Le SI peut configurer une liste explicite de profils dans `.env` :
+
+```ini
+RUNNER_IMAGES=jit=ghcr.io/actions/actions-runner:latest,jit-rust=ghcr.io/example/runner-rust:stable,jit-node=ghcr.io/example/runner-node:stable
+```
+
+Le workflow choisit exactement un profil, par exemple `runs-on: [self-hosted, linux, jit-rust]`.
+Un job sans profil connu est ignoré ; si plusieurs profils sont demandés, il est ignoré avec un
+avertissement. Les labels sont comparés sans tenir compte de la casse. En mode multi-images,
+chaque runner est enregistré avec `self-hosted`, `linux` et le label du profil choisi.
+Les noms de profil `self-hosted` et `linux` sont réservés et refusés.
+
+Sans `RUNNER_IMAGES`, le comportement existant de `JOB_LABEL`, `RUNNER_IMAGE` et `RUNNER_LABELS`
+est conservé. En mode multi-images, `RUNNER_LABELS` est ignoré : les labels personnalisés qu'il
+contient ne sont pas attribués. Un job demandant un tel label ne pourra pas utiliser ces runners.
+Ne demandez pas seulement les labels communs (`self-hosted`, `linux`), car GitHub peut alors attribuer
+le job à n'importe quel runner compatible. Réservez aussi ces labels aux runners appropriés.
+
+Chaque image doit pouvoir exécuter `./run.sh --jitconfig …` depuis son répertoire de travail et
+utiliser `/home/runner/_work`. Les images absentes sont téléchargées au démarrage ; les tags mobiles
+ne sont pas rafraîchis automatiquement. Le téléchargement de registres privés authentifiés n'est pas
+encore pris en charge.
 
 ## Mise en place
 

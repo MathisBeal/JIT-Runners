@@ -7,17 +7,19 @@ use tokio::{
 };
 use tracing::{Instrument, error, info, info_span, warn};
 
-use crate::config::RunnerConfig;
+use crate::config::{RunnerConfig, RunnerProfile};
 
 const MANAGED_LABEL: &str = "io.github.gh-jit-orchestrator.managed";
 const JOB_ID_LABEL: &str = "io.github.gh-jit-orchestrator.job-id";
 const REPO_LABEL: &str = "io.github.gh-jit-orchestrator.repository";
+const PROFILE_LABEL: &str = "io.github.gh-jit-orchestrator.profile";
 
 /// Job GitHub Actions en attente d'un runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedJob {
     pub repo: String,
     pub job_id: u64,
+    pub profile: RunnerProfile,
 }
 
 /// Configuration JIT d'un runner enregistré auprès de GitHub.
@@ -90,32 +92,37 @@ pub struct RunnerManager<C, R> {
     runtime: C,
     registry: R,
     cfg: RunnerConfig,
+    profiles: Vec<RunnerProfile>,
     slots: Arc<Semaphore>,
 }
 
 impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
-    pub fn new(runtime: C, registry: R, cfg: RunnerConfig) -> Self {
+    pub fn new(runtime: C, registry: R, cfg: RunnerConfig, profiles: Vec<RunnerProfile>) -> Self {
         let slots = Arc::new(Semaphore::new(cfg.max_concurrent_runners as usize));
         Self {
             runtime,
             registry,
             cfg,
+            profiles,
             slots,
         }
     }
 
-    /// Télécharge l'image du runner si elle n'est pas présente localement.
-    pub async fn ensure_image(&self) -> Result<()> {
-        let image = &self.cfg.runner_image;
-        if self.runtime.image_exists(image).await? {
-            return Ok(());
+    /// Télécharge les images des profils absentes localement.
+    pub async fn ensure_images(&self) -> Result<()> {
+        let mut checked = std::collections::HashSet::new();
+        for profile in &self.profiles {
+            let image = &profile.image;
+            if !checked.insert(image) || self.runtime.image_exists(image).await? {
+                continue;
+            }
+            info!(
+                image,
+                "Image runner absente localement, téléchargement en cours"
+            );
+            self.runtime.pull_image(image).await?;
+            info!(image, "Image runner téléchargée");
         }
-        info!(
-            image,
-            "Image runner absente localement, téléchargement en cours"
-        );
-        self.runtime.pull_image(image).await?;
-        info!(image, "Image runner téléchargée");
         Ok(())
     }
 
@@ -130,7 +137,8 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             let span = info_span!(
                 "job",
                 job_id = label(JOB_ID_LABEL),
-                repo = label(REPO_LABEL)
+                repo = label(REPO_LABEL),
+                profile = label(PROFILE_LABEL)
             );
             let id = container.id;
 
@@ -164,7 +172,8 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     }
 
     async fn run_job(self: Arc<Self>, job: QueuedJob) {
-        let span = info_span!("job", job_id = job.job_id, repo = %job.repo);
+        let span =
+            info_span!("job", job_id = job.job_id, repo = %job.repo, profile = %job.profile.label);
         async move {
             let Ok(_permit) = self.slots.clone().acquire_owned().await else {
                 return;
@@ -180,14 +189,10 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     async fn execute(&self, job: &QueuedJob) -> Result<()> {
         info!("Slot acquis, génération de la configuration JIT");
         let runner_name = format!("jit-runner-{}", job.job_id);
+        let labels = self.cfg.labels_for(&job.profile);
         let jit = match self
             .registry
-            .generate_jit_config(
-                &job.repo,
-                &runner_name,
-                self.cfg.runner_group_id,
-                &self.cfg.runner_labels,
-            )
+            .generate_jit_config(&job.repo, &runner_name, self.cfg.runner_group_id, &labels)
             .await
         {
             Ok(jit) => jit,
@@ -222,12 +227,13 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     fn container_spec(&self, job: &QueuedJob, jit_config: String) -> ContainerSpec {
         ContainerSpec {
             name: format!("gh-runner-{}", job.job_id),
-            image: self.cfg.runner_image.clone(),
+            image: job.profile.image.clone(),
             cmd: vec!["./run.sh".into(), "--jitconfig".into(), jit_config],
             labels: HashMap::from([
                 (MANAGED_LABEL.into(), "true".into()),
                 (JOB_ID_LABEL.into(), job.job_id.to_string()),
                 (REPO_LABEL.into(), job.repo.clone()),
+                (PROFILE_LABEL.into(), job.profile.label.clone()),
             ]),
             memory_bytes: self.cfg.memory_bytes(),
             work_tmpfs_size: self.cfg.runner_work_tmpfs_size.clone(),
@@ -357,6 +363,7 @@ mod tests {
     struct MockRegistry {
         responses: Mutex<VecDeque<Result<JitConfig, JitConfigError>>>,
         deleted: Mutex<Vec<(String, u64)>>,
+        labels: Mutex<Vec<Vec<String>>>,
     }
 
     impl MockRegistry {
@@ -377,8 +384,9 @@ mod tests {
             _repo: &str,
             _runner_name: &str,
             _runner_group_id: u64,
-            _labels: &[String],
+            labels: &[String],
         ) -> Result<JitConfig, JitConfigError> {
+            self.labels.lock().unwrap().push(labels.to_vec());
             self.responses
                 .lock()
                 .unwrap()
@@ -402,6 +410,7 @@ mod tests {
         QueuedJob {
             repo: "octo/repo".into(),
             job_id,
+            profile: "jit=runner:test".parse().unwrap(),
         }
     }
 
@@ -409,6 +418,7 @@ mod tests {
         RunnerConfig {
             max_concurrent_runners,
             runner_image: "runner:test".into(),
+            runner_images: None,
             job_label: "jit".into(),
             runner_labels: vec!["self-hosted".into()],
             runner_group_id: 1,
@@ -421,10 +431,13 @@ mod tests {
     type Manager = Arc<RunnerManager<Arc<MockRuntime>, Arc<MockRegistry>>>;
 
     fn manager(runtime: &Arc<MockRuntime>, registry: &Arc<MockRegistry>, slots: u32) -> Manager {
+        let cfg = config(slots);
+        let profiles = cfg.profiles().unwrap();
         Arc::new(RunnerManager::new(
             Arc::clone(runtime),
             Arc::clone(registry),
-            config(slots),
+            cfg,
+            profiles,
         ))
     }
 
@@ -588,16 +601,52 @@ mod tests {
             ..Default::default()
         });
         manager(&present, &registry, 1)
-            .ensure_image()
+            .ensure_images()
             .await
             .unwrap();
         assert!(present.pulled.lock().unwrap().is_empty());
 
         let missing = Arc::new(MockRuntime::default());
         manager(&missing, &registry, 1)
-            .ensure_image()
+            .ensure_images()
             .await
             .unwrap();
         assert_eq!(*missing.pulled.lock().unwrap(), ["runner:test"]);
+    }
+
+    #[tokio::test]
+    async fn profile_image_and_labels_are_isolated() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mut cfg = config(1);
+        cfg.runner_labels = vec!["gpu".into(), "jit".into(), "jit-rust".into()];
+        cfg.runner_images = Some(vec![
+            "jit=runner:default".parse().unwrap(),
+            "jit-rust=runner:rust".parse().unwrap(),
+        ]);
+        let profiles = cfg.profiles().unwrap();
+        let manager = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry.clone(),
+            cfg,
+            profiles,
+        ));
+        manager.ensure_images().await.unwrap();
+        assert_eq!(
+            *runtime.pulled.lock().unwrap(),
+            ["runner:default", "runner:rust"]
+        );
+
+        let mut rust_job = job(1);
+        rust_job.profile = "jit-rust=runner:rust".parse().unwrap();
+        runtime.finish("gh-runner-1", 0);
+        manager.run_job(rust_job).await;
+        let specs = runtime.started.lock().unwrap();
+        assert_eq!(specs[0].image, "runner:rust");
+        assert_eq!(specs[0].labels[PROFILE_LABEL], "jit-rust");
+        assert_eq!(
+            *registry.labels.lock().unwrap(),
+            [vec!["self-hosted", "linux", "jit-rust"]]
+        );
     }
 }
