@@ -114,7 +114,10 @@ async fn webhook(
     }
 
     match header(&headers, "x-github-event") {
-        Some("ping") => return (StatusCode::OK, "pong"),
+        Some("ping") => {
+            info!(delivery, "Ping webhook GitHub reçu et authentifié");
+            return (StatusCode::OK, "pong");
+        }
         Some("workflow_job") => {}
         event => {
             debug!(delivery, event, "Événement ignoré");
@@ -144,6 +147,11 @@ async fn webhook(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Write},
+        sync::Mutex,
+    };
+
     use axum::{body::Body, http::Request};
     use serde_json::json;
     use tower::ServiceExt;
@@ -259,5 +267,61 @@ mod tests {
         let (app, _rx) = app();
         let status = post(app, "ping", b"{}", Some(sign(b"{}"))).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn authenticated_ping_is_logged_at_info() {
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Buffer(Arc::new(Mutex::new(Vec::new())));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        let (router, _rx) = app();
+        let request = Request::post("/webhook")
+            .header("x-github-event", "ping")
+            .header("x-github-delivery", "delivery-123")
+            .header("x-hub-signature-256", sign(b"{}"))
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let (router, _rx) = app();
+        let invalid = Request::post("/webhook")
+            .header("x-github-event", "ping")
+            .header("x-github-delivery", "invalid-delivery")
+            .header("x-hub-signature-256", sign(b"wrong"))
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(invalid).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.lines().any(|line| line.contains("delivery-123")
+            && line.contains("Ping webhook GitHub reçu et authentifié")));
+        assert!(!logs.lines().any(|line| line.contains("invalid-delivery")
+            && line.contains("Ping webhook GitHub reçu et authentifié")));
     }
 }
