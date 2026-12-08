@@ -1,9 +1,19 @@
-use std::{convert::Infallible, fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    fmt, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
-use clap::Args;
+use anyhow::{Context, Result, bail};
+use croner::Cron;
+use serde::Deserialize;
 
-/// Chaîne sensible qui n'apparaît jamais en clair dans les logs ou le `Debug`.
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
 pub struct Secret(String);
 
 impl Secret {
@@ -26,122 +36,124 @@ impl FromStr for Secret {
     }
 }
 
-#[derive(Debug, Clone, Args)]
-#[allow(clippy::struct_field_names)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogConfig {
-    /// Répertoire des fichiers de logs (rotation quotidienne)
-    #[arg(long, env = "LOG_DIR", default_value = "logs", global = true)]
+    #[serde(rename = "directory")]
     pub log_dir: PathBuf,
-
-    /// Nombre de jours de logs conservés sur disque
-    #[arg(
-        long,
-        env = "LOG_RETENTION_DAYS",
-        default_value_t = 7,
-        value_parser = clap::value_parser!(u16).range(1..),
-        global = true
-    )]
+    #[serde(rename = "retention_days")]
     pub log_retention_days: u16,
-
-    /// Filtre de logs au format `tracing_subscriber::EnvFilter` (ex: `info`, `gh_jit_orchestrator=debug`)
-    #[arg(long, env = "LOG_LEVEL", default_value = "info", global = true)]
+    #[serde(rename = "level")]
     pub log_level: String,
 }
 
-#[derive(Debug, Clone, Args)]
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            log_dir: "logs".into(),
+            log_retention_days: 7,
+            log_level: "info".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AppConfig {
-    /// Secret partagé du webhook GitHub (vérification HMAC SHA-256)
-    #[arg(long, env = "WEBHOOK_SECRET", hide_env_values = true)]
     pub webhook_secret: Secret,
-
-    /// ID (ou Client ID) de la GitHub App
-    #[arg(long, env = "GITHUB_APP_ID")]
     pub github_app_id: String,
-
-    /// ID d'installation de la GitHub App
-    #[arg(long, env = "GITHUB_INSTALLATION_ID")]
     pub github_installation_id: u64,
-
-    /// Clé privée PEM de la GitHub App
-    #[arg(
-        long,
-        env = "PRIVATE_KEY_PATH",
-        default_value = "/opt/github-orchestrator/private-key.pem"
-    )]
     pub private_key_path: PathBuf,
-
-    /// URL de l'API GitHub (à changer pour GitHub Enterprise Server)
-    #[arg(long, env = "GITHUB_API_URL", default_value = "https://api.github.com")]
     pub github_api_url: String,
-
-    /// Adresse d'écoute du serveur webhook
-    #[arg(long, env = "BIND_ADDR", default_value = "127.0.0.1:8000")]
     pub bind_addr: SocketAddr,
-
-    #[command(flatten)]
     pub runner: RunnerConfig,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RunnerConfig {
-    /// Nombre maximum de runners exécutés simultanément
-    #[arg(
-        long,
-        env = "MAX_CONCURRENT_RUNNERS",
-        default_value_t = 2,
-        value_parser = clap::value_parser!(u32).range(1..)
-    )]
+    #[serde(rename = "max_concurrent")]
     pub max_concurrent_runners: u32,
-
-    /// Image Docker du runner
-    #[arg(
-        long,
-        env = "RUNNER_IMAGE",
-        default_value = "ghcr.io/actions/actions-runner:latest"
-    )]
-    pub runner_image: String,
-
-    /// Label de job déclenchant la création d'un runner JIT
-    #[arg(long, env = "JOB_LABEL", default_value = "jit")]
-    pub job_label: String,
-
-    /// Labels attribués aux runners créés (séparés par des virgules)
-    #[arg(
-        long,
-        env = "RUNNER_LABELS",
-        value_delimiter = ',',
-        default_value = "self-hosted,linux,jit"
-    )]
-    pub runner_labels: Vec<String>,
-
-    /// ID du groupe de runners
-    #[arg(long, env = "RUNNER_GROUP_ID", default_value_t = 1)]
+    #[serde(rename = "group_id")]
     pub runner_group_id: u64,
-
-    /// Limite mémoire d'un runner, en Mio
-    #[arg(
-        long,
-        env = "RUNNER_MEMORY_MB",
-        default_value_t = 4096,
-        value_parser = clap::value_parser!(i64).range(6..)
-    )]
+    #[serde(rename = "memory_mb")]
     pub runner_memory_mb: i64,
-
-    /// Taille du tmpfs monté sur le répertoire de travail du runner
-    #[arg(long, env = "RUNNER_WORK_TMPFS_SIZE", default_value = "2G")]
+    #[serde(rename = "work_tmpfs_size")]
     pub runner_work_tmpfs_size: String,
-
-    /// Durée maximale d'exécution d'un runner avant destruction forcée, en minutes
-    #[arg(
-        long,
-        env = "RUNNER_TIMEOUT_MINUTES",
-        default_value_t = 360,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
+    #[serde(rename = "timeout_minutes")]
     pub runner_timeout_minutes: u64,
+    #[serde(skip)]
+    pub runner_images: Vec<RunnerProfile>,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runners: 2,
+            runner_group_id: 1,
+            runner_memory_mb: 4096,
+            runner_work_tmpfs_size: "2G".into(),
+            runner_timeout_minutes: 360,
+            runner_images: Vec::new(),
+        }
+    }
 }
 
 impl RunnerConfig {
+    pub fn profiles(&self) -> Result<Vec<RunnerProfile>> {
+        if self.runner_images.is_empty() {
+            bail!("Définissez au moins un profil dans [profiles]");
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut images = HashMap::new();
+        for profile in &self.runner_images {
+            if profile.image.is_empty() || profile.image.chars().any(char::is_whitespace) {
+                bail!(
+                    "L'image du profil {} doit être non vide et sans espaces",
+                    profile.label
+                );
+            }
+            if let Some(previous) = images.insert(&profile.image, &profile.label) {
+                bail!(
+                    "L'image {} est utilisée par les profils {} et {} ; utilisez des alias pour partager un profil",
+                    profile.image,
+                    previous,
+                    profile.label
+                );
+            }
+            if profile.aliases.len() > 97 {
+                bail!(
+                    "Le profil {} dépasse la limite de 100 labels GitHub",
+                    profile.label
+                );
+            }
+            for name in profile.names() {
+                if name.is_empty() || name.chars().any(char::is_whitespace) {
+                    bail!("Les noms de profil et alias doivent être non vides et sans espaces");
+                }
+                if ["self-hosted", "linux"]
+                    .iter()
+                    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                {
+                    bail!("Label de profil ou alias réservé : {name}");
+                }
+                if !names.insert(name.to_ascii_lowercase()) {
+                    bail!("Label de profil ou alias dupliqué : {name}");
+                }
+            }
+            if let Some(expression) = &profile.refresh_cron {
+                parse_refresh_cron(expression)
+                    .with_context(|| format!("Cron invalide pour le profil {}", profile.label))?;
+            }
+        }
+        Ok(self.runner_images.clone())
+    }
+
+    pub fn labels_for(&self, profile: &RunnerProfile) -> Vec<String> {
+        let mut labels = vec!["self-hosted".into(), "linux".into(), profile.label.clone()];
+        labels.extend(profile.aliases.iter().cloned());
+        labels
+    }
+
     pub fn memory_bytes(&self) -> i64 {
         self.runner_memory_mb * 1024 * 1024
     }
@@ -151,14 +163,315 @@ impl RunnerConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunnerProfile {
+    pub label: String,
+    pub image: String,
+    pub aliases: Vec<String>,
+    pub refresh_cron: Option<String>,
+}
+
+impl RunnerProfile {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.label.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+}
+
+pub fn parse_refresh_cron(expression: &str) -> Result<Cron> {
+    if expression.split_whitespace().count() != 5 {
+        bail!("Utilisez cinq champs cron : minute heure jour mois jour-de-semaine");
+    }
+    let cron: Cron = expression.parse().context("Expression cron invalide")?;
+    cron.find_next_occurrence(&chrono::Utc::now(), false)
+        .context("Expression cron sans prochaine occurrence")?;
+    Ok(cron)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileFile {
+    image: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    refresh_cron: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServerFile {
+    bind_addr: SocketAddr,
+}
+
+impl Default for ServerFile {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 8000)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitHubFile {
+    webhook_secret: Secret,
+    app_id: String,
+    installation_id: u64,
+    #[serde(default = "default_private_key_path")]
+    private_key_path: PathBuf,
+    #[serde(default = "default_github_api_url")]
+    api_url: String,
+}
+
+fn default_private_key_path() -> PathBuf {
+    "/opt/github-orchestrator/private-key.pem".into()
+}
+
+fn default_github_api_url() -> String {
+    "https://api.github.com".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
+    github: GitHubFile,
+    profiles: BTreeMap<String, ProfileFile>,
+    #[serde(default)]
+    server: ServerFile,
+    #[serde(default)]
+    runners: RunnerConfig,
+    #[serde(default)]
+    logs: LogConfig,
+}
+
+pub struct Config {
+    pub app: AppConfig,
+    pub log: LogConfig,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Impossible de lire la configuration {}", path.display()))?;
+        Self::parse(&contents)
+            .with_context(|| format!("Configuration invalide dans {}", path.display()))
+    }
+
+    fn parse(contents: &str) -> Result<Self> {
+        let file: ConfigFile = toml::from_str(contents).map_err(|error: toml::de::Error| {
+            let position = error.span().map_or_else(String::new, |span| {
+                let before = &contents[..span.start];
+                let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+                format!(" (ligne {line})")
+            });
+            let detail = if error.message().starts_with("missing field `") {
+                format!(" : {}", error.message())
+            } else {
+                String::new()
+            };
+            anyhow::anyhow!("TOML invalide ou champs incorrects{position}{detail}")
+        })?;
+
+        if file.github.webhook_secret.expose().trim().is_empty()
+            || file.github.app_id.trim().is_empty()
+            || file.github.installation_id == 0
+        {
+            bail!(
+                "github.webhook_secret, github.app_id et github.installation_id sont obligatoires"
+            );
+        }
+        if file.runners.max_concurrent_runners == 0
+            || file.runners.max_concurrent_runners as usize > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            bail!(
+                "runners.max_concurrent doit être supérieur à zéro et compatible avec le système"
+            );
+        }
+        if !(6..=i64::MAX / (1024 * 1024)).contains(&file.runners.runner_memory_mb) {
+            bail!(
+                "runners.memory_mb doit être supérieur ou égal à 6 et ne pas dépasser la limite Docker"
+            );
+        }
+        if file.runners.runner_timeout_minutes == 0
+            || file.runners.runner_timeout_minutes > u64::MAX / 60
+        {
+            bail!("runners.timeout_minutes doit être une durée valide et non nulle");
+        }
+        if file.runners.runner_work_tmpfs_size.trim().is_empty() {
+            bail!("runners.work_tmpfs_size ne peut pas être vide");
+        }
+        if file.logs.log_retention_days == 0 {
+            bail!("logs.retention_days doit être supérieur à zéro");
+        }
+        tracing_subscriber::EnvFilter::try_new(&file.logs.log_level)
+            .context("Filtre logs.level invalide")?;
+
+        let mut runner = file.runners;
+        runner.runner_images = file
+            .profiles
+            .into_iter()
+            .map(|(label, profile)| RunnerProfile {
+                label,
+                image: profile.image,
+                aliases: profile.aliases,
+                refresh_cron: profile.refresh_cron,
+            })
+            .collect();
+        runner.profiles()?;
+        Ok(Self {
+            app: AppConfig {
+                webhook_secret: file.github.webhook_secret,
+                github_app_id: file.github.app_id,
+                github_installation_id: file.github.installation_id,
+                private_key_path: file.github.private_key_path,
+                github_api_url: file.github.api_url,
+                bind_addr: file.server.bind_addr,
+                runner,
+            },
+            log: file.logs,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const VALID: &str = r#"
+[github]
+webhook_secret = "a-secret"
+app_id = "123"
+installation_id = 42
+[profiles.jit]
+image = "runner:latest"
+[profiles.jit-rust]
+image = "runner:rust"
+"#;
+
     #[test]
-    fn secret_is_redacted_in_debug() {
-        let secret: Secret = "super-secret".parse().unwrap();
-        assert_eq!(format!("{secret:?}"), "Secret(***)");
-        assert_eq!(secret.expose(), "super-secret");
+    fn parses_profiles_defaults_and_redacts_secret() {
+        let config = Config::parse(VALID).unwrap();
+        assert_eq!(config.app.runner.profiles().unwrap().len(), 2);
+        assert_eq!(config.app.runner.memory_bytes(), 4096 * 1024 * 1024);
+        assert_eq!(config.log.log_retention_days, 7);
+        assert_eq!(format!("{:?}", config.app.webhook_secret), "Secret(***)");
+        let example = Config::parse(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(example.app.runner.profiles().unwrap()[0].label, "jit");
+        assert_eq!(
+            example.log.log_dir,
+            PathBuf::from("/var/log/gh-jit-orchestrator")
+        );
+    }
+
+    #[test]
+    fn parses_explicit_server_runner_and_log_settings() {
+        let contents = format!(
+            "{VALID}\n[server]\nbind_addr = '127.0.0.1:8080'\n\
+             [runners]\nmax_concurrent = 3\ngroup_id = 4\nmemory_mb = 8192\n\
+             work_tmpfs_size = '4G'\ntimeout_minutes = 15\n\
+             [logs]\ndirectory = '/tmp/jit-logs'\nretention_days = 4\nlevel = 'debug'\n"
+        );
+        let cfg = Config::parse(&contents).unwrap();
+        assert_eq!(cfg.app.bind_addr.port(), 8080);
+        assert_eq!(cfg.app.runner.max_concurrent_runners, 3);
+        assert_eq!(cfg.app.runner.runner_group_id, 4);
+        assert_eq!(cfg.app.runner.memory_bytes(), 8192 * 1024 * 1024);
+        assert_eq!(cfg.app.runner.runner_work_tmpfs_size, "4G");
+        assert_eq!(cfg.app.runner.timeout(), Duration::from_secs(900));
+        assert_eq!(cfg.log.log_dir, PathBuf::from("/tmp/jit-logs"));
+        assert_eq!(cfg.log.log_retention_days, 4);
+        assert_eq!(cfg.log.log_level, "debug");
+    }
+
+    #[test]
+    fn rejects_invalid_profiles_and_limits() {
+        for invalid in [
+            VALID.replace("[profiles.jit-rust]", "[profiles.JIT]"),
+            VALID.replace("[profiles.jit-rust]", "[profiles.linux]"),
+            VALID.replace("runner:rust", ""),
+            format!("{VALID}\n[runners]\nmax_concurrent = 0\n"),
+            format!("{VALID}\n[runners]\nmemory_mb = 9223372036854775807\n"),
+            format!("{VALID}\n[runners]\ntimeout_minutes = 0\n"),
+            format!("{VALID}\n[logs]\nretention_days = 0\n"),
+            format!("{VALID}\n[logs]\nunknown = 1\n"),
+            "[github]\nwebhook_secret = 'secret'\napp_id = '123'\ninstallation_id = 42\n[profiles]\n".to_string(),
+        ] {
+            assert!(Config::parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_errors_do_not_expose_secret() {
+        let invalid = VALID.replace("installation_id = 42", "installation_id = \"a-secret\"");
+        let error = Config::parse(&invalid).err().unwrap().to_string();
+        assert!(!error.contains("a-secret"));
+    }
+
+    #[test]
+    fn validates_aliases_and_cron_across_profiles() {
+        let valid = VALID.replace(
+            "image = \"runner:latest\"",
+            "image = \"runner:latest\"\naliases = [\"jit-prod\"]\nrefresh_cron = \"0 5 * * 1\"",
+        );
+        let cfg = Config::parse(&valid).unwrap();
+        let profile = cfg.app.runner.profiles().unwrap().remove(0);
+        assert_eq!(
+            cfg.app.runner.labels_for(&profile),
+            ["self-hosted", "linux", "jit", "jit-prod"]
+        );
+        for invalid in [
+            valid.replace("jit-prod", "JIT"),
+            valid.replace("jit-prod", "JIT-RUST"),
+            valid.replace("jit-prod", "LINUX"),
+            valid.replace("jit-prod", ""),
+            valid.replace("aliases = [\"jit-prod\"]", "aliases = [\"same\", \"SAME\"]"),
+            valid.replace(
+                "image = \"runner:rust\"",
+                "image = \"runner:rust\"\naliases = [\"JIT-PROD\"]",
+            ),
+            valid.replace("0 5 * * 1", "invalid"),
+            valid.replace("0 5 * * 1", "0 0 5 * * 1"),
+        ] {
+            assert!(Config::parse(&invalid).is_err());
+        }
+
+        let aliases = (0..98)
+            .map(|n| format!("\"alias-{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let too_many = VALID.replace(
+            "image = \"runner:latest\"",
+            &format!("image = \"runner:latest\"\naliases = [{aliases}]"),
+        );
+        assert!(Config::parse(&too_many).is_err());
+    }
+
+    #[test]
+    fn rejects_shared_image_references_but_accepts_distinct_tags() {
+        let shared = VALID.replace("runner:rust", "runner:latest");
+        let error = Config::parse(&shared).err().unwrap().to_string();
+        assert!(error.contains("runner:latest"));
+        assert!(error.contains("jit") && error.contains("jit-rust"));
+        assert!(error.contains("alias"));
+
+        let scheduled = shared.replace(
+            "image = \"runner:latest\"",
+            "image = \"runner:latest\"\nrefresh_cron = \"0 3 * * *\"",
+        );
+        assert!(Config::parse(&scheduled).is_err());
+
+        let distinct = VALID.replace("runner:rust", "runner:Latest");
+        assert!(Config::parse(&distinct).is_ok());
+    }
+
+    #[test]
+    fn cron_weekday_and_timezone_are_standard() {
+        use chrono::TimeZone;
+        let cron = parse_refresh_cron("0 5 * * 1").unwrap();
+        let tuesday = chrono::Utc.with_ymd_and_hms(2026, 12, 8, 6, 0, 0).unwrap();
+        let expected = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 5, 0, 0).unwrap();
+        assert_eq!(
+            cron.find_next_occurrence(&tuesday, false).unwrap(),
+            expected
+        );
     }
 }

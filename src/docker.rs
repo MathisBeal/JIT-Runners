@@ -4,7 +4,10 @@ use anyhow::{Context, Result, bail};
 use bollard::{
     Docker,
     errors::Error as DockerError,
-    models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig},
+    models::{
+        ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, CreateImageInfo,
+        HostConfig,
+    },
     query_parameters::{
         CreateContainerOptions, CreateImageOptions, InspectImageOptions,
         ListContainersOptionsBuilder, RemoveContainerOptions, StartContainerOptions,
@@ -38,6 +41,45 @@ fn is_not_found(err: &DockerError) -> bool {
     )
 }
 
+fn check_pull_progress(image: &str, step: CreateImageInfo) -> Result<()> {
+    if let Some(detail) = step.error_detail {
+        bail!(
+            "Échec du téléchargement de l'image {image} : {}",
+            detail
+                .message
+                .unwrap_or_else(|| "erreur Docker sans détail".into())
+        );
+    }
+    Ok(())
+}
+
+fn container_info(c: ContainerSummary) -> Result<ContainerInfo> {
+    let id =
+        c.id.context("Docker n'a pas renvoyé l'identifiant d'un conteneur")?;
+    let state = c
+        .state
+        .context("Docker n'a pas renvoyé l'état d'un conteneur")?;
+    let running = match state {
+        ContainerSummaryStateEnum::RUNNING
+        | ContainerSummaryStateEnum::PAUSED
+        | ContainerSummaryStateEnum::RESTARTING
+        | ContainerSummaryStateEnum::REMOVING
+        | ContainerSummaryStateEnum::STOPPING => true,
+        ContainerSummaryStateEnum::CREATED
+        | ContainerSummaryStateEnum::EXITED
+        | ContainerSummaryStateEnum::DEAD
+        | ContainerSummaryStateEnum::STOPPED => false,
+        ContainerSummaryStateEnum::EMPTY => bail!("État Docker inconnu pour le conteneur {id}"),
+    };
+    Ok(ContainerInfo {
+        id,
+        labels: c.labels.unwrap_or_default(),
+        image: c.image,
+        image_id: c.image_id,
+        running,
+    })
+}
+
 impl ContainerRuntime for DockerRuntime {
     async fn image_exists(&self, image: &str) -> Result<bool> {
         match self
@@ -51,14 +93,38 @@ impl ContainerRuntime for DockerRuntime {
         }
     }
 
+    async fn image_id(&self, image: &str) -> Result<Option<String>> {
+        match self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
+            Ok(info) => Ok(Some(
+                info.id
+                    .context("Docker n'a pas renvoyé l'identifiant de l'image")?,
+            )),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("Impossible d'inspecter l'image {image}")),
+        }
+    }
+
     async fn pull_image(&self, image: &str) -> Result<()> {
         let options = CreateImageOptions {
             from_image: Some(image.to_owned()),
             ..Default::default()
         };
         let mut progress = self.docker.create_image(Some(options), None, None);
+        let mut received = false;
         while let Some(step) = progress.next().await {
-            step.with_context(|| format!("Échec du téléchargement de l'image {image}"))?;
+            let step =
+                step.with_context(|| format!("Échec du téléchargement de l'image {image}"))?;
+            received = true;
+            check_pull_progress(image, step)?;
+        }
+        if !received {
+            bail!(
+                "Le démon Docker n'a renvoyé aucun statut pour le téléchargement de l'image {image}"
+            );
         }
         Ok(())
     }
@@ -75,16 +141,7 @@ impl ContainerRuntime for DockerRuntime {
             .await
             .context("Impossible de lister les conteneurs")?;
 
-        Ok(containers
-            .into_iter()
-            .filter_map(|c| {
-                Some(ContainerInfo {
-                    id: c.id?,
-                    labels: c.labels.unwrap_or_default(),
-                    running: c.state == Some(ContainerSummaryStateEnum::RUNNING),
-                })
-            })
-            .collect())
+        containers.into_iter().map(container_info).collect()
     }
 
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<()> {
@@ -148,5 +205,39 @@ impl ContainerRuntime for DockerRuntime {
                 Err(e).with_context(|| format!("Impossible de supprimer le conteneur {name}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::ErrorDetail;
+
+    #[test]
+    fn pull_errors_are_reported() {
+        let progress = CreateImageInfo {
+            error_detail: Some(ErrorDetail {
+                message: Some("accès refusé".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            check_pull_progress("runner:test", progress)
+                .unwrap_err()
+                .to_string()
+                .contains("accès refusé")
+        );
+    }
+
+    #[test]
+    fn active_and_incomplete_container_metadata_is_handled_conservatively() {
+        let paused = ContainerSummary {
+            id: Some("runner".into()),
+            state: Some(ContainerSummaryStateEnum::PAUSED),
+            ..Default::default()
+        };
+        assert!(container_info(paused).unwrap().running);
+        assert!(container_info(ContainerSummary::default()).is_err());
     }
 }

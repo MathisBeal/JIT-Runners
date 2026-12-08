@@ -1,11 +1,17 @@
 use anyhow::{Context, Result};
-use bollard::{Docker, query_parameters::InspectImageOptions};
+use bollard::Docker;
 use tracing::{info, warn};
 
-use crate::{config::AppConfig, github::GitHubClient};
+use crate::{
+    config::AppConfig, docker::DockerRuntime, github::GitHubClient, runner::ContainerRuntime,
+};
 
 /// Vérifie la configuration, la clé privée, l'authentification GitHub App et l'accès à Docker.
 pub async fn run(cfg: AppConfig) -> Result<()> {
+    let profiles = cfg
+        .runner
+        .profiles()
+        .context("Configuration des profils invalide")?;
     info!("Vérification de l'environnement gh-jit-orchestrator");
     info!(
         app_id = cfg.github_app_id,
@@ -30,18 +36,23 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         "Connexion Docker OK"
     );
 
-    let image = &cfg.runner.runner_image;
-    if docker
-        .inspect_image(image, None::<InspectImageOptions>)
-        .await
-        .is_ok()
-    {
-        info!(image, "Image runner présente localement");
-    } else {
-        warn!(
-            image,
-            "Image runner absente localement, elle sera téléchargée au démarrage du serveur"
+    let runtime = DockerRuntime::new(docker);
+    for profile in profiles {
+        info!(
+            profile = %profile.label,
+            aliases = ?profile.aliases,
+            refresh_cron = ?profile.refresh_cron,
+            "Profil runner configuré (cron en UTC)"
         );
+        if runtime.image_exists(&profile.image).await? {
+            info!(profile = %profile.label, image = %profile.image, "Image runner présente localement");
+        } else {
+            warn!(
+                profile = %profile.label,
+                image = %profile.image,
+                "Image runner absente localement, elle sera téléchargée au démarrage du serveur"
+            );
+        }
     }
 
     info!("Tout est prêt pour le démarrage");

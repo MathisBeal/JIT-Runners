@@ -1,23 +1,32 @@
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use chrono::Utc;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc},
     task::JoinHandle,
 };
 use tracing::{Instrument, error, info, info_span, warn};
 
-use crate::config::RunnerConfig;
+use crate::config::{RunnerConfig, RunnerProfile, parse_refresh_cron};
 
 const MANAGED_LABEL: &str = "io.github.gh-jit-orchestrator.managed";
 const JOB_ID_LABEL: &str = "io.github.gh-jit-orchestrator.job-id";
 const REPO_LABEL: &str = "io.github.gh-jit-orchestrator.repository";
+const PROFILE_LABEL: &str = "io.github.gh-jit-orchestrator.profile";
+const IMAGE_LABEL: &str = "io.github.gh-jit-orchestrator.image";
 
 /// Job GitHub Actions en attente d'un runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedJob {
     pub repo: String,
     pub job_id: u64,
+    pub profile: RunnerProfile,
 }
 
 /// Configuration JIT d'un runner enregistré auprès de GitHub.
@@ -49,12 +58,15 @@ pub struct ContainerSpec {
 pub struct ContainerInfo {
     pub id: String,
     pub labels: HashMap<String, String>,
+    pub image: Option<String>,
+    pub image_id: Option<String>,
     pub running: bool,
 }
 
 /// Opérations nécessaires sur le moteur de conteneurs (Docker en production).
 pub trait ContainerRuntime: Send + Sync + 'static {
     fn image_exists(&self, image: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn image_id(&self, image: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     fn pull_image(&self, image: &str) -> impl Future<Output = Result<()>> + Send;
     /// Liste tous les conteneurs (y compris arrêtés) portant le label donné.
     fn list_containers(
@@ -90,33 +102,135 @@ pub struct RunnerManager<C, R> {
     runtime: C,
     registry: R,
     cfg: RunnerConfig,
+    profiles: Vec<RunnerProfile>,
     slots: Arc<Semaphore>,
+    image_locks: HashMap<String, Arc<RwLock<()>>>,
+    image_operations: RwLock<()>,
 }
 
 impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
-    pub fn new(runtime: C, registry: R, cfg: RunnerConfig) -> Self {
+    pub fn new(runtime: C, registry: R, cfg: RunnerConfig, profiles: Vec<RunnerProfile>) -> Self {
         let slots = Arc::new(Semaphore::new(cfg.max_concurrent_runners as usize));
+        let image_locks = profiles
+            .iter()
+            .map(|profile| (profile.image.clone(), Arc::new(RwLock::new(()))))
+            .collect();
         Self {
             runtime,
             registry,
             cfg,
+            profiles,
             slots,
+            image_locks,
+            image_operations: RwLock::new(()),
         }
     }
 
-    /// Télécharge l'image du runner si elle n'est pas présente localement.
-    pub async fn ensure_image(&self) -> Result<()> {
-        let image = &self.cfg.runner_image;
-        if self.runtime.image_exists(image).await? {
-            return Ok(());
+    /// Télécharge les images des profils absentes localement.
+    pub async fn ensure_images(&self) -> Result<()> {
+        let mut checked = std::collections::HashSet::new();
+        for profile in &self.profiles {
+            let image = &profile.image;
+            if !checked.insert(image) || self.runtime.image_exists(image).await? {
+                continue;
+            }
+            info!(
+                image,
+                "Image runner absente localement, téléchargement en cours"
+            );
+            self.runtime.pull_image(image).await?;
+            info!(image, "Image runner téléchargée");
         }
+        Ok(())
+    }
+
+    /// Planifie les pulls en UTC ; les images partagées utilisent le même verrou.
+    pub fn spawn_refresh_tasks(self: &Arc<Self>) -> Result<()> {
+        let mut scheduled = HashSet::new();
+        for profile in &self.profiles {
+            let Some(expression) = &profile.refresh_cron else {
+                continue;
+            };
+            if !scheduled.insert((profile.image.clone(), expression.clone())) {
+                continue;
+            }
+            let cron = parse_refresh_cron(expression)?;
+            let image = profile.image.clone();
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                loop {
+                    let next = match cron.find_next_occurrence(&Utc::now(), false) {
+                        Ok(next) => next,
+                        Err(e) => {
+                            error!(
+                                image,
+                                "Impossible de calculer le prochain rafraîchissement : {e}"
+                            );
+                            return;
+                        }
+                    };
+                    loop {
+                        let remaining = next.signed_duration_since(Utc::now());
+                        if remaining <= chrono::Duration::zero() {
+                            break;
+                        }
+                        let Ok(sleep) = remaining.to_std() else {
+                            error!(image, "Durée du prochain rafraîchissement invalide");
+                            return;
+                        };
+                        tokio::time::sleep(sleep.min(Duration::from_secs(60))).await;
+                    }
+                    if let Err(e) = this.refresh_image_when_idle(&image).await {
+                        error!(image, "Rafraîchissement de l'image échoué : {e:#}");
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn refresh_image_when_idle(&self, image: &str) -> Result<()> {
+        let image_lock = self
+            .image_locks
+            .get(image)
+            .context("Image non configurée")?;
         info!(
             image,
-            "Image runner absente localement, téléchargement en cours"
+            "Rafraîchissement planifié : attente de la fin des runners"
         );
-        self.runtime.pull_image(image).await?;
-        info!(image, "Image runner téléchargée");
-        Ok(())
+        let _guard = image_lock.write().await;
+        loop {
+            let admission = self.image_operations.write().await;
+            let image_id = self.runtime.image_id(image).await?;
+            let containers = self.runtime.list_containers(MANAGED_LABEL).await?;
+            let busy = containers.iter().any(|container| {
+                if !container.running {
+                    return false;
+                }
+                let reference = container
+                    .labels
+                    .get(IMAGE_LABEL)
+                    .or(container.image.as_ref());
+                reference.is_none()
+                    || container.image_id.is_none()
+                    || reference.is_some_and(|reference| reference == image)
+                    || image_id
+                        .as_ref()
+                        .is_some_and(|id| container.image_id.as_ref() == Some(id))
+            });
+            if !busy {
+                info!(image, "Téléchargement de la dernière image");
+                self.runtime.pull_image(image).await?;
+                info!(image, "Image mise à jour");
+                return Ok(());
+            }
+            drop(admission);
+            warn!(
+                image,
+                "Un runner existant utilise encore l'image ; nouvelle vérification dans 10 secondes"
+            );
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
     }
 
     /// Reprend le suivi des runners laissés par une instance précédente de l'orchestrateur
@@ -130,7 +244,8 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             let span = info_span!(
                 "job",
                 job_id = label(JOB_ID_LABEL),
-                repo = label(REPO_LABEL)
+                repo = label(REPO_LABEL),
+                profile = label(PROFILE_LABEL)
             );
             let id = container.id;
 
@@ -138,10 +253,23 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 span.in_scope(|| info!(container = %id, "Reprise du suivi d'un runner existant"));
                 // Les runners repris occupent un slot, dans la limite de ceux disponibles.
                 let permit = self.slots.clone().try_acquire_owned().ok();
+                let reference = container
+                    .labels
+                    .get(IMAGE_LABEL)
+                    .or(container.image.as_ref());
+                let locks: Vec<_> = match reference.and_then(|image| self.image_locks.get(image)) {
+                    Some(lock) => vec![Arc::clone(lock)],
+                    None => self.image_locks.values().cloned().collect(),
+                };
+                let mut image_guards = Vec::with_capacity(locks.len());
+                for lock in locks {
+                    image_guards.push(lock.read_owned().await);
+                }
                 let this = Arc::clone(self);
                 supervisors.push(tokio::spawn(
                     async move {
                         let _permit: Option<OwnedSemaphorePermit> = permit;
+                        let _image_guards = image_guards;
                         if let Err(e) = this.supervise(&id).await {
                             error!("{e:#}");
                         }
@@ -164,10 +292,25 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     }
 
     async fn run_job(self: Arc<Self>, job: QueuedJob) {
-        let span = info_span!("job", job_id = job.job_id, repo = %job.repo);
+        let span =
+            info_span!("job", job_id = job.job_id, repo = %job.repo, profile = %job.profile.label);
         async move {
-            let Ok(_permit) = self.slots.clone().acquire_owned().await else {
+            let Some(image_lock) = self.image_locks.get(&job.profile.image) else {
+                error!(image = %job.profile.image, "Image du job absente de la configuration");
                 return;
+            };
+            let (_permit, _image_guard) = loop {
+                let Ok(permit) = self.slots.clone().acquire_owned().await else {
+                    error!("Semaphore des runners fermée");
+                    return;
+                };
+                match Arc::clone(image_lock).try_read_owned() {
+                    Ok(guard) => break (permit, guard),
+                    Err(_) => {
+                        drop(permit);
+                        drop(Arc::clone(image_lock).read_owned().await);
+                    }
+                }
             };
             if let Err(e) = self.execute(&job).await {
                 error!("{e:#}");
@@ -178,16 +321,13 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     }
 
     async fn execute(&self, job: &QueuedJob) -> Result<()> {
+        let admission = self.image_operations.read().await;
         info!("Slot acquis, génération de la configuration JIT");
         let runner_name = format!("jit-runner-{}", job.job_id);
+        let labels = self.cfg.labels_for(&job.profile);
         let jit = match self
             .registry
-            .generate_jit_config(
-                &job.repo,
-                &runner_name,
-                self.cfg.runner_group_id,
-                &self.cfg.runner_labels,
-            )
+            .generate_jit_config(&job.repo, &runner_name, self.cfg.runner_group_id, &labels)
             .await
         {
             Ok(jit) => jit,
@@ -207,6 +347,7 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             self.discard_runner(&job.repo, jit.runner_id).await;
             return Err(e);
         }
+        drop(admission);
         info!(
             container = spec.name,
             runner_id = jit.runner_id,
@@ -222,12 +363,14 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     fn container_spec(&self, job: &QueuedJob, jit_config: String) -> ContainerSpec {
         ContainerSpec {
             name: format!("gh-runner-{}", job.job_id),
-            image: self.cfg.runner_image.clone(),
+            image: job.profile.image.clone(),
             cmd: vec!["./run.sh".into(), "--jitconfig".into(), jit_config],
             labels: HashMap::from([
                 (MANAGED_LABEL.into(), "true".into()),
                 (JOB_ID_LABEL.into(), job.job_id.to_string()),
                 (REPO_LABEL.into(), job.repo.clone()),
+                (PROFILE_LABEL.into(), job.profile.label.clone()),
+                (IMAGE_LABEL.into(), job.profile.image.clone()),
             ]),
             memory_bytes: self.cfg.memory_bytes(),
             work_tmpfs_size: self.cfg.runner_work_tmpfs_size.clone(),
@@ -299,6 +442,10 @@ mod tests {
         started: Mutex<Vec<ContainerSpec>>,
         removed: Mutex<Vec<String>>,
         pulled: Mutex<Vec<String>>,
+        pull_gate: Option<Arc<Semaphore>>,
+        fail_pull: bool,
+        image_ids: HashMap<String, String>,
+        listed: Mutex<usize>,
     }
 
     impl MockRuntime {
@@ -323,13 +470,34 @@ mod tests {
         async fn image_exists(&self, _image: &str) -> Result<bool> {
             Ok(self.image_present)
         }
+        async fn image_id(&self, image: &str) -> Result<Option<String>> {
+            Ok(Some(
+                self.image_ids
+                    .get(image)
+                    .cloned()
+                    .unwrap_or_else(|| image.into()),
+            ))
+        }
         async fn pull_image(&self, image: &str) -> Result<()> {
             self.pulled.lock().unwrap().push(image.into());
+            if let Some(gate) = &self.pull_gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            if self.fail_pull {
+                anyhow::bail!("échec du pull simulé");
+            }
             Ok(())
         }
         async fn list_containers(&self, label: &str) -> Result<Vec<ContainerInfo>> {
             assert_eq!(label, MANAGED_LABEL);
-            Ok(self.existing.clone())
+            *self.listed.lock().unwrap() += 1;
+            let removed = self.removed.lock().unwrap();
+            Ok(self
+                .existing
+                .iter()
+                .filter(|c| !removed.contains(&c.id))
+                .cloned()
+                .collect())
         }
         async fn create_and_start(&self, spec: &ContainerSpec) -> Result<()> {
             if self.fail_start {
@@ -357,6 +525,7 @@ mod tests {
     struct MockRegistry {
         responses: Mutex<VecDeque<Result<JitConfig, JitConfigError>>>,
         deleted: Mutex<Vec<(String, u64)>>,
+        labels: Mutex<Vec<Vec<String>>>,
     }
 
     impl MockRegistry {
@@ -377,8 +546,9 @@ mod tests {
             _repo: &str,
             _runner_name: &str,
             _runner_group_id: u64,
-            _labels: &[String],
+            labels: &[String],
         ) -> Result<JitConfig, JitConfigError> {
+            self.labels.lock().unwrap().push(labels.to_vec());
             self.responses
                 .lock()
                 .unwrap()
@@ -402,15 +572,22 @@ mod tests {
         QueuedJob {
             repo: "octo/repo".into(),
             job_id,
+            profile: RunnerProfile {
+                label: "jit".into(),
+                image: "runner:test".into(),
+                ..Default::default()
+            },
         }
     }
 
     fn config(max_concurrent_runners: u32) -> RunnerConfig {
         RunnerConfig {
             max_concurrent_runners,
-            runner_image: "runner:test".into(),
-            job_label: "jit".into(),
-            runner_labels: vec!["self-hosted".into()],
+            runner_images: vec![RunnerProfile {
+                label: "jit".into(),
+                image: "runner:test".into(),
+                ..Default::default()
+            }],
             runner_group_id: 1,
             runner_memory_mb: 512,
             runner_work_tmpfs_size: "1G".into(),
@@ -421,10 +598,13 @@ mod tests {
     type Manager = Arc<RunnerManager<Arc<MockRuntime>, Arc<MockRegistry>>>;
 
     fn manager(runtime: &Arc<MockRuntime>, registry: &Arc<MockRegistry>, slots: u32) -> Manager {
+        let cfg = config(slots);
+        let profiles = cfg.profiles().unwrap();
         Arc::new(RunnerManager::new(
             Arc::clone(runtime),
             Arc::clone(registry),
-            config(slots),
+            cfg,
+            profiles,
         ))
     }
 
@@ -552,11 +732,15 @@ mod tests {
                 ContainerInfo {
                     id: "running".into(),
                     labels: labels("1"),
+                    image: Some("runner:test".into()),
+                    image_id: Some("runner:test".into()),
                     running: true,
                 },
                 ContainerInfo {
                     id: "stopped".into(),
                     labels: labels("2"),
+                    image: Some("runner:test".into()),
+                    image_id: Some("runner:test".into()),
                     running: false,
                 },
             ],
@@ -588,16 +772,262 @@ mod tests {
             ..Default::default()
         });
         manager(&present, &registry, 1)
-            .ensure_image()
+            .ensure_images()
             .await
             .unwrap();
         assert!(present.pulled.lock().unwrap().is_empty());
 
         let missing = Arc::new(MockRuntime::default());
         manager(&missing, &registry, 1)
-            .ensure_image()
+            .ensure_images()
             .await
             .unwrap();
         assert_eq!(*missing.pulled.lock().unwrap(), ["runner:test"]);
+    }
+
+    #[tokio::test]
+    async fn profile_image_and_labels_are_isolated() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mut cfg = config(1);
+        cfg.runner_images = vec![
+            RunnerProfile {
+                label: "jit".into(),
+                image: "runner:default".into(),
+                ..Default::default()
+            },
+            RunnerProfile {
+                label: "jit-rust".into(),
+                image: "runner:rust".into(),
+                aliases: vec!["rust-build".into()],
+                ..Default::default()
+            },
+        ];
+        let profiles = cfg.profiles().unwrap();
+        let manager = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry.clone(),
+            cfg,
+            profiles,
+        ));
+        manager.ensure_images().await.unwrap();
+        assert_eq!(
+            *runtime.pulled.lock().unwrap(),
+            ["runner:default", "runner:rust"]
+        );
+
+        let mut rust_job = job(1);
+        rust_job.profile = RunnerProfile {
+            label: "jit-rust".into(),
+            image: "runner:rust".into(),
+            aliases: vec!["rust-build".into()],
+            ..Default::default()
+        };
+        runtime.finish("gh-runner-1", 0);
+        manager.run_job(rust_job).await;
+        let specs = runtime.started.lock().unwrap();
+        assert_eq!(specs[0].image, "runner:rust");
+        assert_eq!(specs[0].labels[PROFILE_LABEL], "jit-rust");
+        assert_eq!(
+            *registry.labels.lock().unwrap(),
+            [vec!["self-hosted", "linux", "jit-rust", "rust-build"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_waits_for_running_jobs_and_blocks_new_jobs_until_pull_finishes() {
+        let gate = Arc::new(Semaphore::new(0));
+        let runtime = Arc::new(MockRuntime {
+            pull_gate: Some(gate.clone()),
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1), jit(2)]);
+        let mgr = manager(&runtime, &registry, 2);
+
+        let first = tokio::spawn(Arc::clone(&mgr).run_job(job(1)));
+        until(|| runtime.started().len() == 1).await;
+        let refreshing = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.refresh_image_when_idle("runner:test").await })
+        };
+        until(|| mgr.image_locks["runner:test"].try_read().is_err()).await;
+        let second = tokio::spawn(Arc::clone(&mgr).run_job(job(2)));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(runtime.pulled.lock().unwrap().is_empty());
+        assert_eq!(runtime.started(), ["gh-runner-1"]);
+
+        runtime.finish("gh-runner-1", 0);
+        first.await.unwrap();
+        until(|| !runtime.pulled.lock().unwrap().is_empty()).await;
+        assert_eq!(runtime.started(), ["gh-runner-1"]);
+        gate.add_permits(1);
+        refreshing.await.unwrap().unwrap();
+        until(|| runtime.started().len() == 2).await;
+        runtime.finish("gh-runner-2", 0);
+        second.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_waits_for_recovered_runner() {
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "recovered".into(),
+                labels: HashMap::new(),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: true,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        let supervisors = mgr.recover_containers().await.unwrap();
+        let refreshing = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.refresh_image_when_idle("runner:test").await })
+        };
+        until(|| mgr.image_locks["runner:test"].try_read().is_err()).await;
+        assert!(runtime.pulled.lock().unwrap().is_empty());
+        runtime.finish("recovered", 0);
+        for supervisor in supervisors {
+            supervisor.await.unwrap();
+        }
+        refreshing.await.unwrap().unwrap();
+        assert_eq!(*runtime.pulled.lock().unwrap(), ["runner:test"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_waits_for_same_image_under_another_tag() {
+        let runtime = Arc::new(MockRuntime {
+            image_ids: HashMap::from([("runner:test".into(), "sha256:same".into())]),
+            existing: vec![ContainerInfo {
+                id: "other-tag".into(),
+                labels: HashMap::new(),
+                image: Some("runner:other".into()),
+                image_id: Some("sha256:same".into()),
+                running: true,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![]);
+        let mut cfg = config(1);
+        cfg.runner_images.push(RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(runtime.clone(), registry, cfg, profiles));
+        let supervisors = mgr.recover_containers().await.unwrap();
+        let refreshing = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.refresh_image_when_idle("runner:test").await })
+        };
+        until(|| *runtime.listed.lock().unwrap() >= 2).await;
+        assert!(runtime.pulled.lock().unwrap().is_empty());
+        runtime.finish("other-tag", 0);
+        for supervisor in supervisors {
+            supervisor.await.unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        refreshing.await.unwrap().unwrap();
+        assert_eq!(*runtime.pulled.lock().unwrap(), ["runner:test"]);
+    }
+
+    #[tokio::test]
+    async fn waiting_refresh_does_not_consume_slots_for_other_images() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(1), jit(2), jit(3)]);
+        let mut cfg = config(2);
+        cfg.runner_images.push(RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(runtime.clone(), registry, cfg, profiles));
+        let first = tokio::spawn(Arc::clone(&mgr).run_job(job(1)));
+        until(|| runtime.started().len() == 1).await;
+        let refreshing = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.refresh_image_when_idle("runner:test").await })
+        };
+        until(|| mgr.image_locks["runner:test"].try_read().is_err()).await;
+        let second = tokio::spawn(Arc::clone(&mgr).run_job(job(2)));
+        let mut other = job(3);
+        other.profile = RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        };
+        let third = tokio::spawn(Arc::clone(&mgr).run_job(other));
+        until(|| runtime.started().len() == 2).await;
+        assert!(runtime.started().contains(&"gh-runner-3".to_owned()));
+        runtime.finish("gh-runner-3", 0);
+        third.await.unwrap();
+        runtime.finish("gh-runner-1", 0);
+        first.await.unwrap();
+        refreshing.await.unwrap().unwrap();
+        until(|| runtime.started().len() == 3).await;
+        runtime.finish("gh-runner-2", 0);
+        second.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_releases_lock_for_jobs() {
+        let runtime = Arc::new(MockRuntime {
+            fail_pull: true,
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mgr = manager(&runtime, &registry, 1);
+        assert!(mgr.refresh_image_when_idle("runner:test").await.is_err());
+        runtime.finish("gh-runner-1", 0);
+        mgr.run_job(job(1)).await;
+        assert_eq!(runtime.started(), ["gh-runner-1"]);
+    }
+
+    #[tokio::test]
+    async fn another_tag_cannot_start_during_pull() {
+        let gate = Arc::new(Semaphore::new(0));
+        let runtime = Arc::new(MockRuntime {
+            pull_gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(1)]);
+        let mut cfg = config(1);
+        cfg.runner_images.push(RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        });
+        let profiles = cfg.profiles().unwrap();
+        let mgr = Arc::new(RunnerManager::new(
+            runtime.clone(),
+            registry.clone(),
+            cfg,
+            profiles,
+        ));
+        let refreshing = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.refresh_image_when_idle("runner:test").await })
+        };
+        until(|| !runtime.pulled.lock().unwrap().is_empty()).await;
+        let mut other = job(1);
+        other.profile = RunnerProfile {
+            label: "other".into(),
+            image: "runner:other".into(),
+            ..Default::default()
+        };
+        let runner = tokio::spawn(Arc::clone(&mgr).run_job(other));
+        until(|| mgr.slots.available_permits() == 0).await;
+        assert!(registry.labels.lock().unwrap().is_empty());
+        gate.add_permits(1);
+        refreshing.await.unwrap().unwrap();
+        until(|| runtime.started().len() == 1).await;
+        runtime.finish("gh-runner-1", 0);
+        runner.await.unwrap();
     }
 }

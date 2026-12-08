@@ -12,9 +12,7 @@ Group=github-orchestrator
 # Accès au socket Docker
 SupplementaryGroups=docker
 WorkingDirectory=/opt/github-orchestrator
-EnvironmentFile=/opt/github-orchestrator/.env
-Environment=LOG_DIR=/var/log/gh-jit-orchestrator
-ExecStart=/opt/github-orchestrator/gh-jit-orchestrator serve
+ExecStart=/opt/github-orchestrator/gh-jit-orchestrator serve --config /opt/github-orchestrator/config.toml
 Restart=always
 RestartSec=5
 # Laisse le temps de terminer les requêtes en cours ; les runners Docker continuent

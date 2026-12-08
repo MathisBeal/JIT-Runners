@@ -15,6 +15,10 @@ use crate::{
 
 /// Démarre le serveur webhook et le dispatcher de runners jusqu'à réception d'un signal d'arrêt.
 pub async fn run(cfg: AppConfig) -> Result<()> {
+    let profiles = cfg
+        .runner
+        .profiles()
+        .context("Configuration des profils invalide")?;
     let docker =
         Docker::connect_with_local_defaults().context("Impossible de joindre le démon Docker")?;
     docker
@@ -27,17 +31,19 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         DockerRuntime::new(docker),
         github,
         cfg.runner.clone(),
+        profiles.clone(),
     ));
-    runners.ensure_image().await?;
+    runners.ensure_images().await?;
     // Les tâches de supervision repartent en arrière-plan ; leurs handles ne sont pas nécessaires.
     drop(runners.recover_containers().await?);
+    runners.spawn_refresh_tasks()?;
 
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     tokio::spawn(Arc::clone(&runners).dispatch(jobs_rx));
 
     let state = Arc::new(AppState {
         webhook_secret: cfg.webhook_secret,
-        job_label: cfg.runner.job_label,
+        profiles,
         jobs: jobs_tx,
     });
 
