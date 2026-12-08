@@ -7,6 +7,7 @@ readonly SERVICE=gh-jit-orchestrator
 readonly SERVICE_USER=github-orchestrator
 readonly PREFIX=/opt/github-orchestrator
 readonly LOG_DIR=/var/log/gh-jit-orchestrator
+readonly STATE_DIR=/var/lib/gh-jit-orchestrator
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==> Attention :\033[0m %s\n' "$*" >&2; }
@@ -49,6 +50,7 @@ main() {
     install -d -o root -g root -m 755 "$PREFIX"
     replace_binary "$SERVICE" "$PREFIX/$SERVICE"
     install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$LOG_DIR"
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$STATE_DIR"
 
     first_install=false
     if [[ ! -f $PREFIX/config.toml ]]; then

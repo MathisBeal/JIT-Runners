@@ -9,6 +9,10 @@ api_url = "https://api.github.com"
 [server]
 bind_addr = "127.0.0.1:8000"
 
+[queue]
+database_path = "/var/lib/gh-jit-orchestrator/jobs.sqlite3"
+reconcile_minutes = 5
+
 [runners]
 max_concurrent = 2
 group_id = 1

@@ -3,7 +3,8 @@ use bollard::Docker;
 use tracing::{info, warn};
 
 use crate::{
-    config::AppConfig, docker::DockerRuntime, github::GitHubClient, runner::ContainerRuntime,
+    config::AppConfig, docker::DockerRuntime, github::GitHubClient, queue::JobStore,
+    runner::ContainerRuntime,
 };
 
 /// Vérifie la configuration, la clé privée, l'authentification GitHub App et l'accès à Docker.
@@ -20,10 +21,27 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     );
 
     check_private_key_permissions(&cfg)?;
+    JobStore::verify_path(&cfg.queue_path)?;
+    info!(path = %cfg.queue_path.display(), "Stockage de la file accessible");
 
     let github = GitHubClient::new(&cfg)?;
     github.installation_token().await?;
     info!("Authentification GitHub App validée (token d'installation obtenu)");
+    let repos = github.repositories().await?;
+    if repos.is_empty() {
+        warn!("Aucun dépôt accessible à cette installation GitHub App");
+    }
+    for repo in &repos {
+        github.check_actions_access(repo).await?;
+        github.check_runner_access(repo).await?;
+    }
+    info!(
+        count = repos.len(),
+        "Accès en lecture aux workflows et runners des dépôts vérifié"
+    );
+    warn!(
+        "La permission Administration en écriture ne peut pas être vérifiée sans créer de runner"
+    );
 
     let docker =
         Docker::connect_with_local_defaults().context("Impossible de joindre le démon Docker")?;

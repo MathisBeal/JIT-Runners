@@ -16,7 +16,7 @@ use bollard::{
 };
 use futures_util::StreamExt;
 
-use crate::runner::{ContainerInfo, ContainerRuntime, ContainerSpec};
+use crate::runner::{ContainerInfo, ContainerRuntime, ContainerSpec, ContainerStartError};
 
 const WORK_DIR: &str = "/home/runner/_work";
 
@@ -165,22 +165,31 @@ impl ContainerRuntime for DockerRuntime {
         containers.into_iter().map(container_info).collect()
     }
 
-    async fn create_and_start(&self, spec: &ContainerSpec) -> Result<()> {
+    async fn create_and_start(&self, spec: &ContainerSpec) -> Result<String, ContainerStartError> {
         let body = container_create_body(spec);
         let options = CreateContainerOptions {
             name: Some(spec.name.clone()),
             ..Default::default()
         };
 
-        self.docker
+        let created = self
+            .docker
             .create_container(Some(options), body)
             .await
-            .with_context(|| format!("Échec de création du conteneur {}", spec.name))?;
+            .map_err(|error| ContainerStartError {
+                error: anyhow::Error::new(error)
+                    .context(format!("Échec de création du conteneur {}", spec.name)),
+                created_id: None,
+            })?;
         self.docker
-            .start_container(&spec.name, None::<StartContainerOptions>)
+            .start_container(&created.id, None::<StartContainerOptions>)
             .await
-            .with_context(|| format!("Échec de démarrage du conteneur {}", spec.name))?;
-        Ok(())
+            .map_err(|error| ContainerStartError {
+                error: anyhow::Error::new(error)
+                    .context(format!("Échec de démarrage du conteneur {}", spec.name)),
+                created_id: Some(created.id.clone()),
+            })?;
+        Ok(created.id)
     }
 
     async fn wait(&self, name: &str) -> Result<i64> {

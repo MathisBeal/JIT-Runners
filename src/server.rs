@@ -3,12 +3,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bollard::Docker;
 use tokio::{net::TcpListener, sync::mpsc};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::{
     config::AppConfig,
     docker::DockerRuntime,
     github::GitHubClient,
+    queue::JobStore,
     runner::RunnerManager,
     webhook::{self, AppState},
 };
@@ -19,6 +20,8 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         .runner
         .profiles()
         .context("Configuration des profils invalide")?;
+    let store =
+        Arc::new(JobStore::open(&cfg.queue_path).context("Impossible d'ouvrir la file des jobs")?);
     let docker =
         Docker::connect_with_local_defaults().context("Impossible de joindre le démon Docker")?;
     docker
@@ -29,22 +32,78 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     let github = GitHubClient::new(&cfg)?;
     let runners = Arc::new(RunnerManager::new(
         DockerRuntime::new(docker),
-        github,
+        github.clone(),
         cfg.runner.clone(),
         profiles.clone(),
     ));
     runners.ensure_images().await?;
     // Les tâches de supervision repartent en arrière-plan ; leurs handles ne sont pas nécessaires.
-    drop(runners.recover_containers().await?);
+    drop(runners.recover_containers_with_store(Some(&store)).await?);
     runners.spawn_refresh_tasks()?;
 
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
-    tokio::spawn(Arc::clone(&runners).dispatch(jobs_rx));
+    let dispatcher =
+        tokio::spawn(Arc::clone(&runners).dispatch_persistent(jobs_rx, Arc::clone(&store)));
+
+    let reconcile_store = Arc::clone(&store);
+    let reconcile_profiles = profiles.clone();
+    let reconcile_tx = jobs_tx.clone();
+    let reconcile_interval = std::time::Duration::from_secs(cfg.reconcile_minutes * 60);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(reconcile_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match github.repositories().await {
+                Ok(repos) => {
+                    for repo in repos {
+                        let jobs = match github.queued_jobs(&repo).await {
+                            Ok(jobs) => jobs,
+                            Err(e) => {
+                                error!(
+                                    repo,
+                                    "Réconciliation échouée, nouvelle tentative à la prochaine occurrence : {e:#}"
+                                );
+                                continue;
+                            }
+                        };
+                        for discovered in jobs {
+                            let Some(job) = webhook::select_job(
+                                discovered.repo,
+                                discovered.job_id,
+                                &discovered.labels,
+                                &reconcile_profiles,
+                            ) else {
+                                continue;
+                            };
+                            match reconcile_store.enqueue(&job) {
+                                Ok(true) => {
+                                    info!(job_id = job.job_id, repo = %job.repo, "Job retrouvé via GitHub");
+                                    if reconcile_tx.send(job).is_err() {
+                                        error!("Dispatcher indisponible pendant la réconciliation");
+                                        return;
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    error!("Enregistrement du job retrouvé impossible : {e:#}")
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => error!(
+                    "Liste des dépôts GitHub inaccessible, nouvelle tentative à la prochaine occurrence : {e:#}"
+                ),
+            }
+        }
+    });
 
     let state = Arc::new(AppState {
         webhook_secret: cfg.webhook_secret,
         profiles,
         jobs: jobs_tx,
+        store,
     });
 
     let listener = TcpListener::bind(cfg.bind_addr)
@@ -56,10 +115,14 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         "Orchestrateur JIT en écoute"
     );
 
-    axum::serve(listener, webhook::router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("Erreur du serveur HTTP")?;
+    tokio::select! {
+        result = async {
+            axum::serve(listener, webhook::router(state))
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        } => result.context("Erreur du serveur HTTP")?,
+        result = dispatcher => anyhow::bail!("Dispatcher des jobs arrêté : {result:?}"),
+    }
 
     info!("Orchestrateur arrêté, les runners en cours seront repris au prochain démarrage");
     Ok(())

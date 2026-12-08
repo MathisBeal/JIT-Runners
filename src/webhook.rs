@@ -16,6 +16,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     config::{RunnerProfile, Secret},
+    queue::JobStore,
     runner::QueuedJob,
 };
 
@@ -25,6 +26,7 @@ pub struct AppState {
     pub webhook_secret: Secret,
     pub profiles: Vec<RunnerProfile>,
     pub jobs: mpsc::UnboundedSender<QueuedJob>,
+    pub store: Arc<JobStore>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -91,27 +93,53 @@ impl WorkflowJobEvent {
         if self.action != "queued" {
             return None;
         }
-        let mut matches = profiles.iter().filter(|profile| {
-            self.workflow_job
-                .labels
-                .iter()
-                .any(|label| profile.names().any(|name| label.eq_ignore_ascii_case(name)))
-        });
-        let profile = matches.next()?;
-        if matches.next().is_some() {
-            warn!(
-                job_id = self.workflow_job.id,
-                repo = %self.repository.full_name,
-                "Job ignoré : plusieurs profils de runner demandés"
-            );
-            return None;
-        }
-        Some(QueuedJob {
-            repo: self.repository.full_name,
-            job_id: self.workflow_job.id,
-            profile: profile.clone(),
-        })
+        select_job(
+            self.repository.full_name,
+            self.workflow_job.id,
+            &self.workflow_job.labels,
+            profiles,
+        )
     }
+}
+
+pub fn select_job(
+    repo: String,
+    job_id: u64,
+    labels: &[String],
+    profiles: &[RunnerProfile],
+) -> Option<QueuedJob> {
+    let mut matches = profiles.iter().filter(|profile| {
+        labels
+            .iter()
+            .any(|label| profile.names().any(|name| label.eq_ignore_ascii_case(name)))
+    });
+    let profile = matches.next()?;
+    if matches.next().is_some() {
+        warn!(
+            job_id,
+            repo = %repo,
+            "Job ignoré : plusieurs profils de runner demandés"
+        );
+        return None;
+    }
+    let unknown: Vec<_> = labels
+        .iter()
+        .filter(|label| {
+            !["self-hosted", "linux"]
+                .iter()
+                .any(|known| label.eq_ignore_ascii_case(known))
+                && !profile.names().any(|name| label.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    if !unknown.is_empty() {
+        warn!(job_id, repo = %repo, ?unknown, "Job ignoré : labels non déclarés par le profil");
+        return None;
+    }
+    Some(QueuedJob {
+        repo,
+        job_id,
+        profile: profile.clone(),
+    })
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -154,14 +182,36 @@ async fn webhook(
         }
     };
 
+    if matches!(event.action.as_str(), "in_progress" | "completed") {
+        if let Err(e) = state
+            .store
+            .finish(&event.repository.full_name, event.workflow_job.id)
+        {
+            error!(delivery, "Impossible d'enregistrer l'état du job : {e:#}");
+            return (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        }
+        return (StatusCode::ACCEPTED, "accepted");
+    }
     let Some(job) = event.into_queued_job(&state.profiles) else {
         return (StatusCode::ACCEPTED, "ignored_job");
     };
 
-    info!(delivery, job_id = job.job_id, repo = %job.repo, profile = %job.profile.label, "Job reçu, mise en file d'attente");
-    if state.jobs.send(job).is_err() {
-        error!(delivery, "File des jobs fermée, job non traité");
-        return (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    match state.store.enqueue(&job) {
+        Ok(true) => {
+            info!(delivery, job_id = job.job_id, repo = %job.repo, profile = %job.profile.label, "Job enregistré");
+            if state.jobs.send(job).is_err() {
+                error!(
+                    delivery,
+                    "Dispatcher indisponible : le job reste enregistré"
+                );
+                return (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            }
+        }
+        Ok(false) => debug!(delivery, job_id = job.job_id, "Job déjà connu"),
+        Err(e) => {
+            error!(delivery, "Impossible d'enregistrer le job : {e:#}");
+            return (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        }
     }
     (StatusCode::ACCEPTED, "accepted")
 }
@@ -204,6 +254,7 @@ mod tests {
                 profile("jit-rust", "runner:rust"),
             ],
             jobs: tx,
+            store: Arc::new(JobStore::memory().unwrap()),
         };
         (router(Arc::new(state)), rx)
     }
@@ -308,6 +359,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn job_with_undeclared_label_is_not_dispatched() {
+        let (app, mut rx) = app();
+        let body = job_payload("queued", &["jit", "gpu"]);
+        assert_eq!(
+            post(app, "workflow_job", &body, Some(sign(&body))).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn alias_selects_same_profile_and_distinct_profiles_remain_ambiguous() {
         let mut default = profile("jit", "runner:default");
         default.aliases.push("jit-prod".into());
@@ -316,6 +378,7 @@ mod tests {
             webhook_secret: SECRET.parse().unwrap(),
             profiles: vec![default.clone(), profile("jit-rust", "runner:rust")],
             jobs: tx,
+            store: Arc::new(JobStore::memory().unwrap()),
         }));
         let body = job_payload("queued", &["JIT-PROD"]);
         assert_eq!(
@@ -323,7 +386,12 @@ mod tests {
             StatusCode::ACCEPTED
         );
         assert_eq!(rx.try_recv().unwrap().profile, default);
-        let body = job_payload("queued", &["jit", "JIT-PROD"]);
+        let body = serde_json::to_vec(&json!({
+            "action": "queued",
+            "workflow_job": { "id": 43, "labels": ["jit", "JIT-PROD"] },
+            "repository": { "full_name": "octo/repo" }
+        }))
+        .unwrap();
         assert_eq!(
             post(router.clone(), "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
@@ -344,6 +412,55 @@ mod tests {
         let status = post(app, "workflow_job", &body, Some(sign(b"other"))).await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_and_out_of_order_events_do_not_enqueue_duplicate_jobs() {
+        let (router, mut rx) = app();
+        let queued = job_payload("queued", &["jit"]);
+        assert_eq!(
+            post(router.clone(), "workflow_job", &queued, Some(sign(&queued))).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(router.clone(), "workflow_job", &queued, Some(sign(&queued))).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        let completed = job_payload("completed", &["jit"]);
+        assert_eq!(
+            post(
+                router.clone(),
+                "workflow_job",
+                &completed,
+                Some(sign(&completed))
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(router, "workflow_job", &queued, Some(sign(&queued))).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(rx.try_recv().is_err());
+
+        let (router, mut rx) = app();
+        assert_eq!(
+            post(
+                router.clone(),
+                "workflow_job",
+                &completed,
+                Some(sign(&completed))
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(router, "workflow_job", &queued, Some(sign(&queued))).await,
+            StatusCode::ACCEPTED
+        );
         assert!(rx.try_recv().is_err());
     }
 

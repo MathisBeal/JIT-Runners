@@ -2,6 +2,7 @@ mod config;
 mod docker;
 mod github;
 mod logging;
+mod queue;
 mod runner;
 mod server;
 mod verify;

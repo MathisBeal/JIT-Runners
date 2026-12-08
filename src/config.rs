@@ -50,7 +50,7 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            log_dir: "logs".into(),
+            log_dir: "/var/log/gh-jit-orchestrator".into(),
             log_retention_days: 7,
             log_level: "info".into(),
         }
@@ -65,6 +65,8 @@ pub struct AppConfig {
     pub private_key_path: PathBuf,
     pub github_api_url: String,
     pub bind_addr: SocketAddr,
+    pub queue_path: PathBuf,
+    pub reconcile_minutes: u64,
     pub runner: RunnerConfig,
 }
 
@@ -106,13 +108,9 @@ impl RunnerConfig {
         let mut names = std::collections::HashSet::new();
         let mut images = HashMap::new();
         for profile in &self.runner_images {
-            if profile.image.is_empty() || profile.image.chars().any(char::is_whitespace) {
-                bail!(
-                    "L'image du profil {} doit être non vide et sans espaces",
-                    profile.label
-                );
-            }
-            if let Some(previous) = images.insert(&profile.image, &profile.label) {
+            let image = normalized_image_reference(&profile.image)
+                .with_context(|| format!("Image invalide pour le profil {}", profile.label))?;
+            if let Some(previous) = images.insert(image, &profile.label) {
                 bail!(
                     "L'image {} est utilisée par les profils {} et {} ; utilisez des alias pour partager un profil",
                     profile.image,
@@ -141,15 +139,10 @@ impl RunnerConfig {
                     profile.label
                 );
             }
-            if profile
-                .work_tmpfs_size
-                .as_ref()
-                .is_some_and(|size| size.trim().is_empty())
-            {
-                bail!(
-                    "profiles.{}.work_tmpfs_size ne peut pas être vide",
-                    profile.label
-                );
+            if let Some(size) = &profile.work_tmpfs_size {
+                validate_tmpfs_size(size).with_context(|| {
+                    format!("profiles.{}.work_tmpfs_size invalide", profile.label)
+                })?;
             }
             for name in profile.names() {
                 if name.is_empty() || name.chars().any(char::is_whitespace) {
@@ -230,6 +223,118 @@ pub fn parse_refresh_cron(expression: &str) -> Result<Cron> {
     Ok(cron)
 }
 
+fn normalized_image_reference(image: &str) -> Result<String> {
+    // La grammaire de la crate ne reconnaît pas encore les registres IPv6.
+    let (input, ipv6_registry) = if let Some(rest) = image.strip_prefix('[') {
+        let (address, suffix) = rest.split_once(']').context("Registre IPv6 invalide")?;
+        let address: std::net::Ipv6Addr = address.parse().context("Registre IPv6 invalide")?;
+        let (port, path) = suffix.split_once('/').context("Chemin d'image manquant")?;
+        if !port.is_empty() {
+            let port = port
+                .strip_prefix(':')
+                .context("Port de registre invalide")?;
+            let port: u16 = port.parse().context("Port de registre invalide")?;
+            if port == 0 {
+                bail!("Port de registre invalide");
+            }
+        }
+        (
+            format!("ipv6-registry{port}/{path}"),
+            Some(format!("[{address}]{port}")),
+        )
+    } else {
+        (image.to_owned(), None)
+    };
+    let reference = docker_image_reference::Reference::from_str(&input)
+        .map_err(|_| anyhow::anyhow!("Référence Docker invalide"))?;
+    let name = reference.name();
+    let (first, rest) = name.split_once('/').unwrap_or((name, ""));
+    let has_registry = !rest.is_empty()
+        && (first.contains('.')
+            || first.contains(':')
+            || first == "localhost"
+            || first.bytes().any(|c| c.is_ascii_uppercase())
+            || ipv6_registry.is_some());
+    let (registry, path) = if has_registry {
+        (ipv6_registry.as_deref().unwrap_or(first), rest)
+    } else {
+        ("docker.io", name)
+    };
+    if ipv6_registry.is_none()
+        && let Some((_, port)) = registry.rsplit_once(':')
+    {
+        let port: u16 = port.parse().context("Port de registre invalide")?;
+        if port == 0 {
+            bail!("Port de registre invalide");
+        }
+    }
+    let registry = if registry == "index.docker.io" {
+        "docker.io"
+    } else {
+        registry
+    };
+    let path = if registry == "docker.io" && !path.contains('/') {
+        format!("library/{path}")
+    } else {
+        path.to_owned()
+    };
+    if format!("{registry}/{path}").len() > 255 {
+        bail!("Nom d'image supérieur à 255 caractères");
+    }
+    if let (Some(algorithm), Some(digest)) = (reference.digest_algorithm(), reference.digest_hex())
+    {
+        let length = match algorithm {
+            "sha256" => 64,
+            "sha384" => 96,
+            "sha512" => 128,
+            _ => bail!("Algorithme de digest non pris en charge"),
+        };
+        if digest.len() != length
+            || !digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            bail!("Digest invalide");
+        }
+        Ok(format!("{registry}/{path}@{algorithm}:{digest}"))
+    } else {
+        Ok(format!(
+            "{registry}/{path}:{}",
+            reference.tag().unwrap_or("latest")
+        ))
+    }
+}
+
+fn validate_tmpfs_size(size: &str) -> Result<()> {
+    if size == "0" {
+        return Ok(());
+    }
+    if let Some(percent) = size.strip_suffix('%') {
+        if percent.is_empty() || !percent.bytes().all(|c| c.is_ascii_digit()) {
+            bail!("le pourcentage tmpfs doit être un entier entre 1 et 100");
+        }
+        let value: u8 = percent.parse().context("pourcentage tmpfs invalide")?;
+        if !(1..=100).contains(&value) {
+            bail!("le pourcentage tmpfs doit être compris entre 1 et 100");
+        }
+        return Ok(());
+    }
+    let (number, factor) = match size.as_bytes().last() {
+        Some(b'k' | b'K') => (&size[..size.len() - 1], 1024_u64),
+        Some(b'm' | b'M') => (&size[..size.len() - 1], 1024_u64.pow(2)),
+        Some(b'g' | b'G') => (&size[..size.len() - 1], 1024_u64.pow(3)),
+        _ => (size, 1),
+    };
+    if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+        bail!("utilisez \"0\" ou un entier positif en octets, éventuellement suivi de K, M ou G");
+    }
+    let bytes = number.parse::<u64>().context("taille numérique invalide")?;
+    if bytes == 0 || bytes.checked_mul(factor).is_none() {
+        bail!("la taille doit être positive et ne pas dépasser la limite système");
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFile {
@@ -248,6 +353,22 @@ struct ProfileFile {
 #[serde(default, deny_unknown_fields)]
 struct ServerFile {
     bind_addr: SocketAddr,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct QueueFile {
+    database_path: PathBuf,
+    reconcile_minutes: u64,
+}
+
+impl Default for QueueFile {
+    fn default() -> Self {
+        Self {
+            database_path: "/var/lib/gh-jit-orchestrator/jobs.sqlite3".into(),
+            reconcile_minutes: 5,
+        }
+    }
 }
 
 impl Default for ServerFile {
@@ -289,6 +410,8 @@ struct ConfigFile {
     runners: RunnerConfig,
     #[serde(default)]
     logs: LogConfig,
+    #[serde(default)]
+    queue: QueueFile,
 }
 
 pub struct Config {
@@ -327,6 +450,57 @@ impl Config {
                 "github.webhook_secret, github.app_id et github.installation_id sont obligatoires"
             );
         }
+        if file.github.app_id.chars().any(char::is_whitespace) {
+            bail!("github.app_id ne peut pas contenir d'espaces");
+        }
+        if file
+            .github
+            .private_key_path
+            .as_os_str()
+            .to_string_lossy()
+            .trim()
+            .is_empty()
+        {
+            bail!("github.private_key_path ne peut pas être vide");
+        }
+        let api_url =
+            reqwest::Url::parse(&file.github.api_url).context("github.api_url invalide")?;
+        if !matches!(api_url.scheme(), "http" | "https")
+            || api_url.host_str().is_none()
+            || !api_url.username().is_empty()
+            || api_url.password().is_some()
+            || api_url.query().is_some()
+            || api_url.fragment().is_some()
+            || file.github.api_url.trim() != file.github.api_url
+            || file.github.api_url.chars().any(char::is_control)
+        {
+            bail!(
+                "github.api_url doit être une URL HTTP(S) sans identifiants, requête ni fragment"
+            );
+        }
+        if file.server.bind_addr.port() == 0 {
+            bail!("server.bind_addr doit utiliser un port non nul");
+        }
+        if file
+            .queue
+            .database_path
+            .as_os_str()
+            .to_string_lossy()
+            .trim()
+            .is_empty()
+        {
+            bail!("queue.database_path ne peut pas être vide");
+        }
+        if file.queue.reconcile_minutes == 0
+            || file.queue.reconcile_minutes > u64::MAX / 60
+            || std::time::Instant::now()
+                .checked_add(Duration::from_secs(
+                    file.queue.reconcile_minutes.saturating_mul(60),
+                ))
+                .is_none()
+        {
+            bail!("queue.reconcile_minutes doit être une durée valide et non nulle");
+        }
         if file.runners.max_concurrent_runners == 0
             || file.runners.max_concurrent_runners as usize > tokio::sync::Semaphore::MAX_PERMITS
         {
@@ -339,16 +513,39 @@ impl Config {
                 "runners.memory_mb doit être supérieur ou égal à 6 et ne pas dépasser la limite Docker"
             );
         }
+        if file.runners.runner_group_id == 0 {
+            bail!("runners.group_id doit être supérieur à zéro");
+        }
         if file.runners.runner_timeout_minutes == 0
             || file.runners.runner_timeout_minutes > u64::MAX / 60
         {
             bail!("runners.timeout_minutes doit être une durée valide et non nulle");
         }
-        if file.runners.runner_work_tmpfs_size.trim().is_empty() {
-            bail!("runners.work_tmpfs_size ne peut pas être vide");
+        let timeout = file.runners.timeout();
+        if chrono::Duration::from_std(timeout)
+            .ok()
+            .and_then(|duration| chrono::Utc::now().checked_add_signed(duration))
+            .is_none()
+        {
+            bail!("runners.timeout_minutes dépasse la limite des dates prises en charge");
+        }
+        validate_tmpfs_size(&file.runners.runner_work_tmpfs_size)
+            .context("runners.work_tmpfs_size invalide")?;
+        if file
+            .logs
+            .log_dir
+            .as_os_str()
+            .to_string_lossy()
+            .trim()
+            .is_empty()
+        {
+            bail!("logs.directory ne peut pas être vide");
         }
         if file.logs.log_retention_days == 0 {
             bail!("logs.retention_days doit être supérieur à zéro");
+        }
+        if file.logs.log_level.trim().is_empty() {
+            bail!("logs.level ne peut pas être vide");
         }
         tracing_subscriber::EnvFilter::try_new(&file.logs.log_level)
             .context("Filtre logs.level invalide")?;
@@ -377,6 +574,8 @@ impl Config {
                 private_key_path: file.github.private_key_path,
                 github_api_url: file.github.api_url,
                 bind_addr: file.server.bind_addr,
+                queue_path: file.queue.database_path,
+                reconcile_minutes: file.queue.reconcile_minutes,
                 runner,
             },
             log: file.logs,
@@ -439,6 +638,108 @@ image = "runner:rust"
         let contents = format!("{VALID}\n[runners]\nwork_tmpfs_size = '0'\n");
         let cfg = Config::parse(&contents).unwrap();
         assert_eq!(cfg.app.runner.runner_work_tmpfs_size, "0");
+    }
+
+    #[test]
+    fn normalizes_and_validates_image_references() {
+        let ubuntu = normalized_image_reference("ubuntu").unwrap();
+        for image in [
+            "ubuntu:latest",
+            "docker.io/library/ubuntu:latest",
+            "index.docker.io/ubuntu",
+        ] {
+            assert_eq!(normalized_image_reference(image).unwrap(), ubuntu);
+        }
+        assert_ne!(normalized_image_reference("ubuntu:22.04").unwrap(), ubuntu);
+        assert_eq!(
+            normalized_image_reference("localhost:5000/example").unwrap(),
+            "localhost:5000/example:latest"
+        );
+        assert_eq!(
+            normalized_image_reference("[::1]:5000/example").unwrap(),
+            "[::1]:5000/example:latest"
+        );
+        let digest = "a".repeat(64);
+        assert_eq!(
+            normalized_image_reference(&format!("ubuntu:latest@sha256:{digest}")).unwrap(),
+            normalized_image_reference(&format!("docker.io/library/ubuntu@sha256:{digest}"))
+                .unwrap()
+        );
+        for invalid in [
+            "",
+            "ubuntu:bad tag",
+            "ubuntu::latest",
+            "localhost:999999/img",
+            "ubuntu@sha256:abcd",
+            "UPPERCASE",
+            "[bad]:5000/img",
+        ] {
+            assert!(normalized_image_reference(invalid).is_err(), "{invalid}");
+        }
+        let invalid = VALID.replace("runner:latest", "http://user:secret@example.com/image");
+        assert!(!format!("{:#}", Config::parse(&invalid).err().unwrap()).contains("secret@"));
+        let duplicate = VALID
+            .replace("runner:latest", "ubuntu")
+            .replace("runner:rust", "docker.io/library/ubuntu:latest");
+        assert!(Config::parse(&duplicate).is_err());
+    }
+
+    #[test]
+    fn validates_tmpfs_sizes_for_global_and_profile() {
+        for size in ["0", "1", "512k", "2G", "10m", "25%", "100%"] {
+            assert!(validate_tmpfs_size(size).is_ok(), "{size}");
+        }
+        for size in [
+            "",
+            " ",
+            "0G",
+            "-1",
+            "2 GB",
+            "2.5G",
+            "oops",
+            "18446744073709551615G",
+            "0%",
+            "101%",
+        ] {
+            let global = format!("{VALID}\n[runners]\nwork_tmpfs_size = '{size}'\n");
+            let profile = VALID.replace(
+                "image = \"runner:rust\"",
+                &format!("image = \"runner:rust\"\nwork_tmpfs_size = '{size}'"),
+            );
+            assert!(Config::parse(&global).is_err(), "{size}");
+            assert!(Config::parse(&profile).is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_general_settings() {
+        for contents in [
+            VALID.replace("app_id = \"123\"", "app_id = \" 123 \""),
+            VALID.replace("installation_id = 42", "installation_id = 0"),
+            VALID.replace(
+                "installation_id = 42",
+                "installation_id = 42\nprivate_key_path = ' '",
+            ),
+            VALID.replace(
+                "installation_id = 42",
+                "installation_id = 42\napi_url = 'ftp://example.com'",
+            ),
+            VALID.replace(
+                "installation_id = 42",
+                "installation_id = 42\napi_url = 'https://example.com/?token=test'",
+            ),
+            format!("{VALID}\n[server]\nbind_addr = '127.0.0.1:0'\n"),
+            format!("{VALID}\n[runners]\ngroup_id = 0\n"),
+            format!("{VALID}\n[runners]\ntimeout_minutes = 1000000000000\n"),
+            format!("{VALID}\n[logs]\ndirectory = ''\n"),
+            format!("{VALID}\n[logs]\nlevel = ''\n"),
+        ] {
+            assert!(Config::parse(&contents).is_err(), "{contents}");
+        }
+        assert_eq!(
+            LogConfig::default().log_dir,
+            PathBuf::from("/var/log/gh-jit-orchestrator")
+        );
     }
 
     #[test]

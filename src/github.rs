@@ -1,5 +1,7 @@
 use std::{
+    collections::HashSet,
     fs,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,7 +14,7 @@ use tracing::debug;
 
 use crate::{
     config::AppConfig,
-    runner::{JitConfig, JitConfigError, RunnerRegistry},
+    runner::{JitConfig, JitConfigError, JobDetails, JobStatus, RegisteredRunner, RunnerRegistry},
 };
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -56,13 +58,14 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+#[derive(Clone)]
 pub struct GitHubClient {
     http: reqwest::Client,
     api_url: String,
     app_id: String,
     installation_id: u64,
     key: EncodingKey,
-    token: Mutex<Option<CachedToken>>,
+    token: Arc<Mutex<Option<CachedToken>>>,
 }
 
 impl GitHubClient {
@@ -86,7 +89,7 @@ impl GitHubClient {
             app_id: cfg.github_app_id.clone(),
             installation_id: cfg.github_installation_id,
             key,
-            token: Mutex::new(None),
+            token: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -126,9 +129,230 @@ impl GitHubClient {
         });
         Ok(res.token)
     }
+
+    async fn get_page<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        page: usize,
+        extra: &[(&str, &str)],
+    ) -> Result<T> {
+        let token = self.installation_token().await?;
+        let url = format!("{}{}", self.api_url, path);
+        send(
+            authed(self.http.get(url), &token)
+                .query(&[("per_page", 100), ("page", page)])
+                .query(extra),
+        )
+        .await?
+        .json()
+        .await
+        .context("Réponse GitHub invalide")
+    }
+
+    pub async fn repositories(&self) -> Result<Vec<String>> {
+        let mut repos = Vec::new();
+        let mut repo_page = 1;
+        loop {
+            let response: RepositoryPage = self
+                .get_page("/installation/repositories", repo_page, &[])
+                .await?;
+            let count = response.repositories.len();
+            repos.extend(response.repositories.into_iter().map(|repo| repo.full_name));
+            if count < 100 {
+                break;
+            }
+            repo_page += 1;
+        }
+        Ok(repos)
+    }
+
+    pub async fn queued_jobs(&self, repo: &str) -> Result<Vec<DiscoveredJob>> {
+        let mut jobs = Vec::new();
+        let mut seen_jobs = HashSet::new();
+        for status in ["queued", "in_progress", "waiting", "pending", "requested"] {
+            let mut windows = vec![None];
+            while let Some(window) = windows.pop() {
+                let created = window
+                    .map(|(start, end): (i64, i64)| -> Result<String> {
+                        let start = chrono::DateTime::from_timestamp(start, 0)
+                            .context("Date de début invalide")?;
+                        let end = chrono::DateTime::from_timestamp(end, 0)
+                            .context("Date de fin invalide")?;
+                        Ok(format!(
+                            "{}..{}",
+                            start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        ))
+                    })
+                    .transpose()?;
+                let mut filters = vec![("status", status)];
+                if let Some(created) = created.as_deref() {
+                    filters.push(("created", created));
+                }
+                let path = format!("/repos/{repo}/actions/runs");
+                let first: RunPage = self
+                    .get_page(&path, 1, &filters)
+                    .await
+                    .with_context(|| format!("Impossible de lister les workflows de {repo}"))?;
+                if first.total_count >= 1000 {
+                    let (start, end) =
+                        window.unwrap_or((0, chrono::Utc::now().timestamp() + 86400));
+                    anyhow::ensure!(
+                        end - start > 1,
+                        "Trop de workflows {status} créés à la même seconde dans {repo} : réconciliation incomplète"
+                    );
+                    let middle = start + (end - start) / 2;
+                    windows.push(Some((start, middle)));
+                    windows.push(Some((middle, end)));
+                    continue;
+                }
+                let mut run_page = 1;
+                let mut runs = first;
+                loop {
+                    let count = runs.workflow_runs.len();
+                    for run in runs.workflow_runs {
+                        let mut job_page = 1;
+                        loop {
+                            let path = format!("/repos/{repo}/actions/runs/{}/jobs", run.id);
+                            let page: JobPage = self
+                                .get_page(&path, job_page, &[("filter", "latest")])
+                                .await?;
+                            let count = page.jobs.len();
+                            jobs.extend(
+                                page.jobs
+                                    .into_iter()
+                                    .filter(|job| {
+                                        job.status == "queued" && seen_jobs.insert(job.id)
+                                    })
+                                    .map(|job| DiscoveredJob {
+                                        repo: repo.to_owned(),
+                                        job_id: job.id,
+                                        labels: job.labels,
+                                    }),
+                            );
+                            if count < 100 {
+                                break;
+                            }
+                            job_page += 1;
+                        }
+                    }
+                    if count < 100 {
+                        break;
+                    }
+                    run_page += 1;
+                    runs = self.get_page(&path, run_page, &filters).await?;
+                }
+            }
+        }
+        Ok(jobs)
+    }
+
+    pub async fn check_actions_access(&self, repo: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/actions/runs");
+        let _: RunPage = self
+            .get_page(&path, 1, &[("status", "queued")])
+            .await
+            .with_context(|| format!("Lecture Actions impossible pour {repo}"))?;
+        Ok(())
+    }
+
+    pub async fn check_runner_access(&self, repo: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/actions/runners");
+        let _: RunnerPage = self
+            .get_page(&path, 1, &[])
+            .await
+            .with_context(|| format!("Lecture des runners impossible pour {repo}"))?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct RepositoryPage {
+    repositories: Vec<Repository>,
+}
+#[derive(Deserialize)]
+struct Repository {
+    full_name: String,
+}
+#[derive(Deserialize)]
+struct RunPage {
+    total_count: u64,
+    workflow_runs: Vec<WorkflowRun>,
+}
+#[derive(Deserialize)]
+struct WorkflowRun {
+    id: u64,
+}
+#[derive(Deserialize)]
+struct JobPage {
+    jobs: Vec<WorkflowJob>,
+}
+#[derive(Deserialize)]
+struct WorkflowJob {
+    id: u64,
+    status: String,
+    labels: Vec<String>,
+}
+#[derive(Deserialize)]
+struct RunnerPage {
+    runners: Vec<RunnerInfo>,
+}
+#[derive(Deserialize)]
+struct RunnerInfo {
+    id: u64,
+    name: String,
+    status: String,
+    busy: bool,
+}
+pub struct DiscoveredJob {
+    pub repo: String,
+    pub job_id: u64,
+    pub labels: Vec<String>,
 }
 
 impl RunnerRegistry for GitHubClient {
+    async fn job_status(&self, repo: &str, job_id: u64) -> Result<JobDetails> {
+        let token = self.installation_token().await?;
+        let url = format!("{}/repos/{repo}/actions/jobs/{job_id}", self.api_url);
+        let job: WorkflowJob = send(authed(self.http.get(url), &token))
+            .await?
+            .json()
+            .await?;
+        let status = match job.status.as_str() {
+            "queued" => JobStatus::Queued,
+            "in_progress" => JobStatus::InProgress,
+            "completed" => JobStatus::Completed,
+            _ => JobStatus::Other,
+        };
+        Ok(JobDetails {
+            status,
+            labels: job.labels,
+        })
+    }
+
+    async fn find_runner(&self, repo: &str, name: &str) -> Result<Option<RegisteredRunner>> {
+        let mut page = 1;
+        loop {
+            let path = format!("/repos/{repo}/actions/runners");
+            let response: RunnerPage = self.get_page(&path, page, &[]).await?;
+            let count = response.runners.len();
+            if let Some(runner) = response
+                .runners
+                .into_iter()
+                .find(|runner| runner.name == name)
+            {
+                return Ok(Some(RegisteredRunner {
+                    id: runner.id,
+                    available: runner.status == "offline" && !runner.busy,
+                }));
+            }
+            if count < 100 {
+                return Ok(None);
+            }
+            page += 1;
+        }
+    }
+
     async fn generate_jit_config(
         &self,
         repo: &str,
@@ -180,7 +404,11 @@ impl RunnerRegistry for GitHubClient {
     async fn delete_runner(&self, repo: &str, runner_id: u64) -> Result<()> {
         let token = self.installation_token().await?;
         let url = format!("{}/repos/{repo}/actions/runners/{runner_id}", self.api_url);
-        send(authed(self.http.delete(url), &token))
+        let response = authed(self.http.delete(url), &token).send().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        check_status(response)
             .await
             .with_context(|| format!("Échec de suppression du runner {runner_id}"))?;
         Ok(())
@@ -207,4 +435,105 @@ async fn check_status(res: Response) -> Result<Response> {
     let body = res.text().await.unwrap_or_default();
     let body: String = body.chars().take(500).collect();
     bail!("GitHub a répondu {status} : {body}")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Json, Router, http::Uri};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn reconciliation_paginates_repositories_runs_jobs_and_runners() {
+        async fn handler(uri: Uri) -> Json<Value> {
+            let query = uri.query().unwrap_or_default();
+            let second = query.split('&').any(|value| value == "page=2");
+            let body = match uri.path() {
+                "/installation/repositories" if !second => json!({
+                    "repositories": (0..100).map(|i| json!({"full_name": format!("org/repo{i}")})).collect::<Vec<_>>()
+                }),
+                "/installation/repositories" => {
+                    json!({"repositories": [{"full_name": "org/repo100"}]})
+                }
+                "/repos/org/repo/actions/runs" if query.contains("status=queued") && !second => {
+                    json!({
+                        "total_count": 101,
+                        "workflow_runs": (0..100).map(|i| json!({"id": i})).collect::<Vec<_>>()
+                    })
+                }
+                "/repos/org/repo/actions/runs" if query.contains("status=queued") => json!({
+                    "total_count": 101, "workflow_runs": [{"id": 100}]
+                }),
+                "/repos/org/repo/actions/runs" => json!({"total_count": 0, "workflow_runs": []}),
+                "/repos/org/overflow/actions/runs"
+                    if query.contains("status=queued") && !query.contains("created=") =>
+                {
+                    json!({"total_count": 1000, "workflow_runs": []})
+                }
+                "/repos/org/overflow/actions/runs" if query.contains("status=queued") => {
+                    json!({"total_count": 1, "workflow_runs": [{"id": 5}]})
+                }
+                "/repos/org/overflow/actions/runs" => {
+                    json!({"total_count": 0, "workflow_runs": []})
+                }
+                "/repos/org/overflow/actions/runs/5/jobs" => json!({
+                    "jobs": [{"id": 99, "status": "queued", "labels": ["jit"]}]
+                }),
+                path if path.starts_with("/repos/org/repo/actions/runs/") => json!({
+                    "jobs": if path.ends_with("/100/jobs") && !second {
+                        (0..100).map(|i| json!({"id": i, "status": "completed", "labels": ["jit"]})).collect::<Vec<_>>()
+                    } else if path.ends_with("/100/jobs") {
+                        vec![json!({"id": 42, "status": "queued", "labels": ["jit"]})]
+                    } else { vec![] }
+                }),
+                "/repos/org/repo/actions/runners" if !second => json!({
+                    "runners": (0..100).map(|i| json!({"id": i, "name": format!("other{i}"), "status": "offline", "busy": false})).collect::<Vec<_>>()
+                }),
+                "/repos/org/repo/actions/runners" => json!({
+                    "runners": [{"id": 123, "name": "target", "status": "offline", "busy": false}]
+                }),
+                _ => panic!("Requête inattendue : {uri}"),
+            };
+            Json(body)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(handler))
+                .await
+                .unwrap();
+        });
+        let github = GitHubClient {
+            http: reqwest::Client::new(),
+            api_url: format!("http://{address}"),
+            app_id: "1".into(),
+            installation_id: 1,
+            key: EncodingKey::from_secret(b"unused").unwrap(),
+            token: Arc::new(Mutex::new(Some(CachedToken {
+                value: "test".into(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            }))),
+        };
+        assert_eq!(github.repositories().await.unwrap().len(), 101);
+        github.check_actions_access("org/repo").await.unwrap();
+        github.check_runner_access("org/repo").await.unwrap();
+        let jobs = github.queued_jobs("org/repo").await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, 42);
+        assert_eq!(jobs[0].labels, ["jit"]);
+        let overflow = github.queued_jobs("org/overflow").await.unwrap();
+        assert_eq!(overflow.len(), 1);
+        assert_eq!(overflow[0].job_id, 99);
+        let runner = github
+            .find_runner("org/repo", "target")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runner.id, 123);
+        assert!(runner.available);
+        server.abort();
+        let _ = server.await;
+    }
 }

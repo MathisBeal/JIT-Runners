@@ -13,7 +13,10 @@ use tokio::{
 };
 use tracing::{Instrument, error, info, info_span, warn};
 
-use crate::config::{RunnerConfig, RunnerProfile, parse_refresh_cron};
+use crate::{
+    config::{RunnerConfig, RunnerProfile, parse_refresh_cron},
+    queue::JobStore,
+};
 
 const MANAGED_LABEL: &str = "io.github.gh-jit-orchestrator.managed";
 const JOB_ID_LABEL: &str = "io.github.gh-jit-orchestrator.job-id";
@@ -21,6 +24,8 @@ const REPO_LABEL: &str = "io.github.gh-jit-orchestrator.repository";
 const PROFILE_LABEL: &str = "io.github.gh-jit-orchestrator.profile";
 const IMAGE_LABEL: &str = "io.github.gh-jit-orchestrator.image";
 const EXCLUSIVE_LABEL: &str = "io.github.gh-jit-orchestrator.exclusive";
+const RUNNER_ID_LABEL: &str = "io.github.gh-jit-orchestrator.runner-id";
+const DEADLINE_LABEL: &str = "io.github.gh-jit-orchestrator.deadline";
 
 /// Job GitHub Actions en attente d'un runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +46,24 @@ pub enum JitConfigError {
     /// Un runner portant ce nom existe déjà (ex: webhook redélivré).
     AlreadyExists,
     Other(anyhow::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum JobStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Other,
+}
+
+pub struct JobDetails {
+    pub status: JobStatus,
+    pub labels: Vec<String>,
+}
+
+pub struct RegisteredRunner {
+    pub id: u64,
+    pub available: bool,
 }
 
 /// Description d'un conteneur runner à créer.
@@ -64,6 +87,11 @@ pub struct ContainerInfo {
     pub running: bool,
 }
 
+pub struct ContainerStartError {
+    pub error: anyhow::Error,
+    pub created_id: Option<String>,
+}
+
 /// Opérations nécessaires sur le moteur de conteneurs (Docker en production).
 pub trait ContainerRuntime: Send + Sync + 'static {
     fn image_exists(&self, image: &str) -> impl Future<Output = Result<bool>> + Send;
@@ -74,7 +102,10 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         &self,
         label: &str,
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send;
-    fn create_and_start(&self, spec: &ContainerSpec) -> impl Future<Output = Result<()>> + Send;
+    fn create_and_start(
+        &self,
+        spec: &ContainerSpec,
+    ) -> impl Future<Output = Result<String, ContainerStartError>> + Send;
     /// Attend la fin du conteneur et retourne son code de sortie.
     fn wait(&self, name: &str) -> impl Future<Output = Result<i64>> + Send;
     /// Supprime le conteneur (de force). Retourne `false` s'il n'existait pas.
@@ -83,6 +114,16 @@ pub trait ContainerRuntime: Send + Sync + 'static {
 
 /// Opérations nécessaires sur l'API GitHub des runners.
 pub trait RunnerRegistry: Send + Sync + 'static {
+    fn job_status(
+        &self,
+        repo: &str,
+        job_id: u64,
+    ) -> impl Future<Output = Result<JobDetails>> + Send;
+    fn find_runner(
+        &self,
+        repo: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<RegisteredRunner>>> + Send;
     fn generate_jit_config(
         &self,
         repo: &str,
@@ -141,6 +182,34 @@ impl Drop for AdmissionPermit {
 struct ExclusiveWaiter {
     admission: Arc<Admission>,
     waiting: bool,
+}
+
+struct ActiveJob {
+    active: Arc<Mutex<HashSet<(String, u64)>>>,
+    key: (String, u64),
+}
+
+struct SupervisionGuard {
+    supervised: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for SupervisionGuard {
+    fn drop(&mut self) {
+        self.supervised
+            .lock()
+            .expect("supervision verrouillée")
+            .remove(&self.id);
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .expect("jobs verrouillés")
+            .remove(&self.key);
+    }
 }
 
 impl Drop for ExclusiveWaiter {
@@ -228,6 +297,8 @@ pub struct RunnerManager<C, R> {
     admission: Arc<Admission>,
     image_locks: HashMap<String, Arc<RwLock<()>>>,
     image_operations: RwLock<()>,
+    recovery_operations: RwLock<()>,
+    supervised: Arc<Mutex<HashSet<String>>>,
 }
 
 impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
@@ -244,6 +315,32 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             admission: Arc::new(Admission::default()),
             image_locks,
             image_operations: RwLock::new(()),
+            recovery_operations: RwLock::new(()),
+            supervised: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    async fn wait_until_finished(&self, store: &JobStore, repo: &str, job_id: u64) -> Result<()> {
+        let mut next_check = tokio::time::Instant::now();
+        loop {
+            if store
+                .get(repo, job_id)?
+                .context("Job absent de la base")?
+                .finished
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= next_check {
+                match self.registry.job_status(repo, job_id).await?.status {
+                    JobStatus::InProgress | JobStatus::Completed => {
+                        store.finish(repo, job_id)?;
+                        return Ok(());
+                    }
+                    JobStatus::Queued | JobStatus::Other => {}
+                }
+                next_check = tokio::time::Instant::now() + Duration::from_secs(10);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -358,9 +455,30 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     /// et supprime les conteneurs déjà terminés.
     ///
     /// Retourne les tâches de supervision des runners repris.
+    #[cfg(test)]
     pub async fn recover_containers(self: &Arc<Self>) -> Result<Vec<JoinHandle<()>>> {
+        self.recover_containers_with_store(None).await
+    }
+
+    pub async fn recover_containers_with_store(
+        self: &Arc<Self>,
+        store: Option<&JobStore>,
+    ) -> Result<Vec<JoinHandle<()>>> {
+        let _recovery = self.recovery_operations.write().await;
         let mut supervisors = Vec::new();
         for container in self.runtime.list_containers(MANAGED_LABEL).await? {
+            if !self
+                .supervised
+                .lock()
+                .expect("supervision verrouillée")
+                .insert(container.id.clone())
+            {
+                continue;
+            }
+            let supervision = SupervisionGuard {
+                supervised: Arc::clone(&self.supervised),
+                id: container.id.clone(),
+            };
             let label = |key| container.labels.get(key).cloned().unwrap_or_default();
             let span = info_span!(
                 "job",
@@ -369,6 +487,35 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 profile = label(PROFILE_LABEL)
             );
             let id = container.id;
+            let repo = container.labels.get(REPO_LABEL).cloned();
+            let runner_id = container
+                .labels
+                .get(RUNNER_ID_LABEL)
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|id| *id != 0);
+            let remaining = container
+                .labels
+                .get(DEADLINE_LABEL)
+                .and_then(|value| value.parse::<i64>().ok())
+                .and_then(chrono::DateTime::from_timestamp_secs)
+                .map(|deadline| {
+                    deadline
+                        .signed_duration_since(Utc::now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO)
+                })
+                .unwrap_or_else(|| {
+                    span.in_scope(|| warn!(container = %id, "Échéance absente ou invalide : reprise avec le timeout configuré"));
+                    self.cfg.timeout()
+                });
+            if repo.as_ref().is_none_or(String::is_empty) || runner_id.is_none() {
+                span.in_scope(|| warn!(container = %id, "Métadonnées GitHub absentes ou invalides : désenregistrement automatique impossible"));
+            }
+            if let (Some(store), Some(repo), Some(runner_id)) = (store, &repo, runner_id) {
+                store
+                    .remember_cleanup(repo, runner_id)
+                    .context("Impossible de sauvegarder le nettoyage du runner repris")?;
+            }
 
             if container.running {
                 span.in_scope(|| info!(container = %id, "Reprise du suivi d'un runner existant"));
@@ -407,34 +554,391 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 };
                 let mut image_guards = Vec::with_capacity(locks.len());
                 for lock in locks {
-                    image_guards.push(lock.read_owned().await);
+                    if let Ok(guard) = lock.try_read_owned() {
+                        image_guards.push(guard);
+                    }
                 }
                 let this = Arc::clone(self);
                 supervisors.push(tokio::spawn(
                     async move {
+                        let _supervision = supervision;
                         let _permit = permit;
                         let _image_guards = image_guards;
-                        if let Err(e) = this.supervise(&id).await {
+                        if let Err(e) = this.supervise(&id, remaining).await {
                             error!("{e:#}");
+                        }
+                        if let (Some(repo), Some(runner_id)) = (repo, runner_id) {
+                            this.discard_runner(&repo, runner_id).await;
                         }
                     }
                     .instrument(span),
                 ));
             } else {
                 span.in_scope(|| info!(container = %id, "Suppression d'un runner terminé"));
-                self.remove_container(&id).instrument(span).await;
+                self.remove_container_until_gone(&id).instrument(span).await;
+                if let (Some(repo), Some(runner_id)) = (repo, runner_id) {
+                    self.discard_runner(&repo, runner_id).await;
+                }
+                drop(supervision);
             }
         }
         Ok(supervisors)
     }
 
     /// Consomme la file des jobs et lance un runner pour chacun.
+    #[cfg(test)]
     pub async fn dispatch(self: Arc<Self>, mut jobs: mpsc::UnboundedReceiver<QueuedJob>) {
         while let Some(job) = jobs.recv().await {
             tokio::spawn(Arc::clone(&self).run_job(job));
         }
     }
 
+    pub async fn dispatch_persistent(
+        self: Arc<Self>,
+        mut jobs: mpsc::UnboundedReceiver<QueuedJob>,
+        store: Arc<JobStore>,
+    ) {
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        let mut maintenance = tokio::spawn(Arc::clone(&self).maintain_store(Arc::clone(&store)));
+        loop {
+            tokio::select! {
+                job = jobs.recv() => {
+                    if job.is_none() { return; }
+                }
+                _ = interval.tick() => {}
+                result = &mut maintenance => {
+                    error!("Tâche de maintenance de la file arrêtée : {result:?}");
+                    return;
+                }
+            }
+            let pending = match store.pending() {
+                Ok(pending) => pending,
+                Err(e) => {
+                    error!("Lecture de la file SQLite impossible : {e:#}");
+                    continue;
+                }
+            };
+            for entry in pending {
+                let key = (entry.repo.clone(), entry.job_id);
+                if !active.lock().expect("jobs verrouillés").insert(key.clone()) {
+                    continue;
+                }
+                let this = Arc::clone(&self);
+                let store = Arc::clone(&store);
+                let active = Arc::clone(&active);
+                tokio::spawn(async move {
+                    let _guard = ActiveJob { active, key };
+                    this.process_stored_job(&store, &entry.repo, entry.job_id)
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn maintain_store(self: Arc<Self>, store: Arc<JobStore>) {
+        let mut cleanup = tokio::time::interval(Duration::from_secs(10));
+        let mut purge = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        purge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cleanup.tick() => {
+                    if let Err(e) = self.cleanup_recovered(&store).await {
+                        warn!("Nettoyage des runners repris différé : {e:#}");
+                    }
+                }
+                _ = purge.tick() => {
+                    match store.purge_finished(Utc::now().timestamp() - 30 * 24 * 60 * 60) {
+                        Ok(0) => {}
+                        Ok(count) => info!(count, "Anciens jobs terminés supprimés"),
+                        Err(e) => warn!("Purge de la file impossible : {e:#}"),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn cleanup_recovered(&self, store: &JobStore) -> Result<()> {
+        let cleanups = store.cleanups()?;
+        if cleanups.is_empty() {
+            return Ok(());
+        }
+        let containers = self.runtime.list_containers(MANAGED_LABEL).await?;
+        for (repo, runner_id) in cleanups {
+            if containers.iter().any(|container| {
+                container.labels.get(REPO_LABEL) == Some(&repo)
+                    && container.labels.get(RUNNER_ID_LABEL) == Some(&runner_id.to_string())
+            }) {
+                continue;
+            }
+            match self.registry.delete_runner(&repo, runner_id).await {
+                Ok(()) => store.clear_cleanup(&repo, runner_id)?,
+                Err(e) => warn!(repo, runner_id, "Désenregistrement différé : {e:#}"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_stored_job(self: &Arc<Self>, store: &JobStore, repo: &str, job_id: u64) {
+        let span = info_span!("job", job_id, repo);
+        async {
+            loop {
+                match self.process_stored_job_once(store, repo, job_id).await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(e) => warn!("Job en attente d'une nouvelle tentative : {e:#}"),
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+        .instrument(span)
+        .await;
+    }
+
+    async fn process_stored_job_once(
+        self: &Arc<Self>,
+        store: &JobStore,
+        repo: &str,
+        job_id: u64,
+    ) -> Result<bool> {
+        let entry = store.get(repo, job_id)?.context("Job absent de la base")?;
+        let containers = self.runtime.list_containers(MANAGED_LABEL).await?;
+        if containers.iter().any(|container| {
+            container
+                .labels
+                .get(REPO_LABEL)
+                .is_some_and(|value| value == repo)
+                && container
+                    .labels
+                    .get(JOB_ID_LABEL)
+                    .is_some_and(|value| value == &job_id.to_string())
+        }) {
+            drop(self.recover_containers_with_store(Some(store)).await?);
+            if entry.container_since.is_some()
+                && entry.runner_id.is_some_and(|runner_id| {
+                    containers.iter().any(|container| {
+                        container
+                            .labels
+                            .get(REPO_LABEL)
+                            .is_some_and(|value| value == repo)
+                            && container
+                                .labels
+                                .get(JOB_ID_LABEL)
+                                .is_some_and(|value| value == &job_id.to_string())
+                            && container
+                                .labels
+                                .get(RUNNER_ID_LABEL)
+                                .is_some_and(|value| value == &runner_id.to_string())
+                    })
+                })
+            {
+                store.set_container_since(repo, job_id, None)?;
+            }
+            return Ok(false);
+        }
+
+        if let Some(since) = entry.container_since {
+            if Utc::now().timestamp().saturating_sub(since) < 120 {
+                return Ok(false);
+            }
+            store.set_container_since(repo, job_id, None)?;
+        }
+        if let Some(runner_id) = entry.runner_id {
+            self.registry.delete_runner(repo, runner_id).await?;
+            store.set_runner_id(repo, job_id, None)?;
+        }
+        if let Some(since) = entry.provisioning_since {
+            if let Some(runner) = self.registry.find_runner(repo, &entry.runner_name).await? {
+                if !runner.available {
+                    warn!(runner_id = runner.id, "Runner JIT incertain encore actif");
+                    return Ok(false);
+                }
+                self.registry.delete_runner(repo, runner.id).await?;
+            } else if Utc::now().timestamp().saturating_sub(since) < 120 {
+                return Ok(false);
+            }
+            store.set_provisioning(repo, job_id, None)?;
+        }
+        if entry.finished {
+            return Ok(true);
+        }
+        let details = self.registry.job_status(repo, job_id).await?;
+        match details.status {
+            JobStatus::Completed | JobStatus::InProgress => {
+                store.finish(repo, job_id)?;
+                return Ok(true);
+            }
+            JobStatus::Other => return Ok(false),
+            JobStatus::Queued => {}
+        }
+
+        if let Some(runner) = self.registry.find_runner(repo, &entry.runner_name).await? {
+            if !runner.available {
+                warn!(
+                    runner_id = runner.id,
+                    "Runner existant encore actif ; nouvelle vérification différée"
+                );
+                return Ok(false);
+            }
+            self.registry.delete_runner(repo, runner.id).await?;
+        }
+
+        let job =
+            crate::webhook::select_job(repo.to_owned(), job_id, &details.labels, &self.profiles)
+                .with_context(|| {
+                    format!(
+                        "Labels du job incompatibles avec les profils (profil enregistré : {})",
+                        entry.profile
+                    )
+                })?;
+        let image_lock = self
+            .image_locks
+            .get(&job.profile.image)
+            .context("Image du profil absente")?;
+        let (_permit, _image_guard) = loop {
+            let permit = tokio::select! {
+                permit = self.admission.acquire(&job.profile, self.cfg.max_concurrent_runners) => permit,
+                result = self.wait_until_finished(store, repo, job_id) => { result?; return Ok(true); }
+            };
+            match Arc::clone(image_lock).try_read_owned() {
+                Ok(guard) => break (permit, guard),
+                Err(_) if job.profile.exclusive => {
+                    let guard = tokio::select! {
+                        guard = Arc::clone(image_lock).read_owned() => guard,
+                        result = self.wait_until_finished(store, repo, job_id) => { result?; return Ok(true); }
+                    };
+                    break (permit, guard);
+                }
+                Err(_) => {
+                    drop(permit);
+                    tokio::select! {
+                        guard = Arc::clone(image_lock).read_owned() => drop(guard),
+                        result = self.wait_until_finished(store, repo, job_id) => { result?; return Ok(true); }
+                    }
+                }
+            }
+        };
+        if store
+            .get(repo, job_id)?
+            .context("Job absent de la base")?
+            .finished
+        {
+            return Ok(true);
+        }
+        let details = self.registry.job_status(repo, job_id).await?;
+        if details.status != JobStatus::Queued
+            || crate::webhook::select_job(repo.to_owned(), job_id, &details.labels, &self.profiles)
+                .as_ref()
+                != Some(&job)
+        {
+            return Ok(false);
+        }
+        self.execute_stored(&job, &entry.runner_name, store).await?;
+        Ok(false)
+    }
+
+    async fn execute_stored(
+        &self,
+        job: &QueuedJob,
+        runner_name: &str,
+        store: &JobStore,
+    ) -> Result<()> {
+        let recovery = self.recovery_operations.read().await;
+        let admission = self.image_operations.read().await;
+        let deadline = Utc::now()
+            .checked_add_signed(chrono::Duration::from_std(self.cfg.timeout())?)
+            .context("Échéance du runner hors limites")?;
+        let labels = self.cfg.labels_for(&job.profile);
+        store.set_provisioning(&job.repo, job.job_id, Some(Utc::now().timestamp()))?;
+        let jit = self
+            .registry
+            .generate_jit_config(&job.repo, runner_name, self.cfg.runner_group_id, &labels)
+            .await
+            .map_err(|error| match error {
+                JitConfigError::AlreadyExists => {
+                    anyhow::anyhow!("Un runner portant le nom {runner_name} existe déjà")
+                }
+                JitConfigError::Other(error) => error,
+            })?;
+        if let Err(error) = store.set_runner_id(&job.repo, job.job_id, Some(jit.runner_id)) {
+            self.discard_runner(&job.repo, jit.runner_id).await;
+            return Err(error.context("Impossible de sauvegarder l'identifiant du runner"));
+        }
+        let details = self.registry.job_status(&job.repo, job.job_id).await?;
+        if store
+            .get(&job.repo, job.job_id)?
+            .context("Job absent de la base")?
+            .finished
+            || details.status != JobStatus::Queued
+            || crate::webhook::select_job(
+                job.repo.clone(),
+                job.job_id,
+                &details.labels,
+                &self.profiles,
+            )
+            .as_ref()
+                != Some(job)
+        {
+            self.registry
+                .delete_runner(&job.repo, jit.runner_id)
+                .await?;
+            store.set_runner_id(&job.repo, job.job_id, None)?;
+            return Ok(());
+        }
+        let mut spec = self.container_spec(
+            job,
+            jit.encoded_jit_config,
+            jit.runner_id,
+            deadline.timestamp(),
+        );
+        spec.name = format!("gh-{runner_name}");
+        store.set_container_since(&job.repo, job.job_id, Some(Utc::now().timestamp()))?;
+        let id = match self.runtime.create_and_start(&spec).await {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(id) = error.created_id {
+                    self.remove_container_until_gone(&id).await;
+                    store.set_container_since(&job.repo, job.job_id, None)?;
+                }
+                return Err(error.error);
+            }
+        };
+        anyhow::ensure!(
+            self.supervised
+                .lock()
+                .expect("supervision verrouillée")
+                .insert(id.clone()),
+            "Conteneur déjà supervisé : {id}"
+        );
+        let _supervision = SupervisionGuard {
+            supervised: Arc::clone(&self.supervised),
+            id: id.clone(),
+        };
+        if let Err(e) = store.set_container_since(&job.repo, job.job_id, None) {
+            error!("Impossible d'enregistrer le démarrage du conteneur : {e:#}");
+        }
+        drop(recovery);
+        drop(admission);
+        info!(
+            container = id,
+            runner_id = jit.runner_id,
+            "Conteneur runner démarré"
+        );
+        let remaining = deadline
+            .signed_duration_since(Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        let outcome = self.supervise(&id, remaining).await;
+        self.registry
+            .delete_runner(&job.repo, jit.runner_id)
+            .await?;
+        store.set_runner_id(&job.repo, job.job_id, None)?;
+        outcome?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn run_job(self: Arc<Self>, job: QueuedJob) {
         let span =
             info_span!("job", job_id = job.job_id, repo = %job.repo, profile = %job.profile.label);
@@ -460,55 +964,34 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                     }
                 }
             };
-            if let Err(e) = self.execute(&job).await {
+            let store = JobStore::memory().expect("stockage de test");
+            store.enqueue(&job).expect("enregistrement du job");
+            let runner_name = format!("runner-{}", job.job_id);
+            store
+                .set_provisioning(&job.repo, job.job_id, Some(Utc::now().timestamp()))
+                .expect("enregistrement de l'intention");
+            if let Err(e) = self.execute_stored(&job, &runner_name, &store).await {
                 error!("{e:#}");
+                store.finish(&job.repo, job.job_id).expect("fin du job");
+                if let Err(e) = self
+                    .process_stored_job_once(&store, &job.repo, job.job_id)
+                    .await
+                {
+                    error!("Nettoyage du test : {e:#}");
+                }
             }
         }
         .instrument(span)
         .await;
     }
 
-    async fn execute(&self, job: &QueuedJob) -> Result<()> {
-        let admission = self.image_operations.read().await;
-        info!("Slot acquis, génération de la configuration JIT");
-        let runner_name = format!("jit-runner-{}", job.job_id);
-        let labels = self.cfg.labels_for(&job.profile);
-        let jit = match self
-            .registry
-            .generate_jit_config(&job.repo, &runner_name, self.cfg.runner_group_id, &labels)
-            .await
-        {
-            Ok(jit) => jit,
-            Err(JitConfigError::AlreadyExists) => {
-                warn!(
-                    runner_name,
-                    "Un runner existe déjà pour ce job (webhook redélivré ?), ignoré"
-                );
-                return Ok(());
-            }
-            Err(JitConfigError::Other(e)) => return Err(e),
-        };
-
-        let spec = self.container_spec(job, jit.encoded_jit_config);
-        if let Err(e) = self.runtime.create_and_start(&spec).await {
-            self.remove_container_until_gone(&spec.name).await;
-            self.discard_runner(&job.repo, jit.runner_id).await;
-            return Err(e);
-        }
-        drop(admission);
-        info!(
-            container = spec.name,
-            runner_id = jit.runner_id,
-            "Conteneur runner démarré"
-        );
-
-        if let Outcome::TimedOut = self.supervise(&spec.name).await? {
-            self.discard_runner(&job.repo, jit.runner_id).await;
-        }
-        Ok(())
-    }
-
-    fn container_spec(&self, job: &QueuedJob, jit_config: String) -> ContainerSpec {
+    fn container_spec(
+        &self,
+        job: &QueuedJob,
+        jit_config: String,
+        runner_id: u64,
+        deadline: i64,
+    ) -> ContainerSpec {
         ContainerSpec {
             name: format!("gh-runner-{}", job.job_id),
             image: job.profile.image.clone(),
@@ -520,6 +1003,8 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 (PROFILE_LABEL.into(), job.profile.label.clone()),
                 (IMAGE_LABEL.into(), job.profile.image.clone()),
                 (EXCLUSIVE_LABEL.into(), job.profile.exclusive.to_string()),
+                (RUNNER_ID_LABEL.into(), runner_id.to_string()),
+                (DEADLINE_LABEL.into(), deadline.to_string()),
             ]),
             memory_bytes: self.cfg.profile_memory_bytes(&job.profile),
             work_tmpfs_size: self
@@ -530,29 +1015,58 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
     }
 
     /// Attend la fin du conteneur (dans la limite du timeout configuré) puis le supprime.
-    async fn supervise(&self, container: &str) -> Result<Outcome> {
-        let waited = tokio::time::timeout(self.cfg.timeout(), self.runtime.wait(container)).await;
-        let outcome = match waited {
-            Ok(Ok(0)) => {
-                info!(container, "Runner terminé avec succès");
-                Ok(Outcome::Exited)
-            }
-            Ok(Ok(exit_code)) => {
-                warn!(container, exit_code, "Runner terminé avec un code d'erreur");
-                Ok(Outcome::Exited)
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
+    async fn supervise(&self, container: &str, remaining: Duration) -> Result<Outcome> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(remaining)
+            .context("Échéance de supervision invalide")?;
+        let outcome = loop {
+            if tokio::time::Instant::now() >= deadline {
                 warn!(
                     container,
                     timeout_minutes = self.cfg.runner_timeout_minutes,
                     "Durée maximale dépassée, destruction forcée du runner"
                 );
-                Ok(Outcome::TimedOut)
+                break Outcome::TimedOut;
+            }
+            match tokio::time::timeout_at(deadline, self.runtime.wait(container)).await {
+                Ok(Ok(0)) => {
+                    info!(container, "Runner terminé avec succès");
+                    break Outcome::Exited;
+                }
+                Ok(Ok(exit_code)) => {
+                    warn!(container, exit_code, "Runner terminé avec un code d'erreur");
+                    break Outcome::Exited;
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        container,
+                        "Attente Docker échouée, nouvelle vérification : {e:#}"
+                    );
+                    match self.runtime.list_containers(MANAGED_LABEL).await {
+                        Ok(containers) if !containers.iter().any(|c| c.id == container) => {
+                            warn!(container, "Le conteneur n'existe plus");
+                            break Outcome::Exited;
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!(container, "Inspection Docker impossible : {e:#}"),
+                    }
+                    tokio::time::sleep_until(
+                        (tokio::time::Instant::now() + Duration::from_secs(10)).min(deadline),
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    warn!(
+                        container,
+                        timeout_minutes = self.cfg.runner_timeout_minutes,
+                        "Durée maximale dépassée, destruction forcée du runner"
+                    );
+                    break Outcome::TimedOut;
+                }
             }
         };
         self.remove_container_until_gone(container).await;
-        outcome
+        Ok(outcome)
     }
 
     async fn remove_container(&self, container: &str) -> bool {
@@ -604,6 +1118,8 @@ mod tests {
     struct MockRuntime {
         image_present: bool,
         fail_start: bool,
+        fail_create: bool,
+        created_id: Option<String>,
         existing: Vec<ContainerInfo>,
         exit_codes: Mutex<HashMap<String, i64>>,
         exited: Notify,
@@ -616,6 +1132,7 @@ mod tests {
         listed: Mutex<usize>,
         fail_removals: Mutex<usize>,
         remove_attempts: Mutex<usize>,
+        wait_failures: Mutex<usize>,
     }
 
     impl MockRuntime {
@@ -669,14 +1186,33 @@ mod tests {
                 .cloned()
                 .collect())
         }
-        async fn create_and_start(&self, spec: &ContainerSpec) -> Result<()> {
+        async fn create_and_start(
+            &self,
+            spec: &ContainerSpec,
+        ) -> Result<String, ContainerStartError> {
+            if self.fail_create {
+                return Err(ContainerStartError {
+                    error: anyhow!("conflit de nom"),
+                    created_id: None,
+                });
+            }
             if self.fail_start {
-                return Err(anyhow!("docker indisponible"));
+                return Err(ContainerStartError {
+                    error: anyhow!("docker indisponible"),
+                    created_id: Some(self.created_id.clone().unwrap_or_else(|| spec.name.clone())),
+                });
             }
             self.started.lock().unwrap().push(spec.clone());
-            Ok(())
+            Ok(self.created_id.clone().unwrap_or_else(|| spec.name.clone()))
         }
         async fn wait(&self, name: &str) -> Result<i64> {
+            {
+                let mut failures = self.wait_failures.lock().unwrap();
+                if *failures > 0 {
+                    *failures -= 1;
+                    return Err(anyhow!("erreur d'attente temporaire"));
+                }
+            }
             loop {
                 let notified = self.exited.notified();
                 if let Some(code) = self.exit_codes.lock().unwrap().get(name) {
@@ -702,6 +1238,9 @@ mod tests {
         responses: Mutex<VecDeque<Result<JitConfig, JitConfigError>>>,
         deleted: Mutex<Vec<(String, u64)>>,
         labels: Mutex<Vec<Vec<String>>>,
+        existing: Mutex<VecDeque<Option<RegisteredRunner>>>,
+        statuses: Mutex<VecDeque<JobStatus>>,
+        job_labels: Mutex<HashMap<u64, Vec<String>>>,
     }
 
     impl MockRegistry {
@@ -717,14 +1256,45 @@ mod tests {
     }
 
     impl RunnerRegistry for Arc<MockRegistry> {
+        async fn job_status(&self, _repo: &str, job_id: u64) -> Result<JobDetails> {
+            Ok(JobDetails {
+                status: self
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(JobStatus::Queued),
+                labels: self
+                    .job_labels
+                    .lock()
+                    .unwrap()
+                    .get(&job_id)
+                    .cloned()
+                    .unwrap_or_else(|| vec!["jit".into()]),
+            })
+        }
+        async fn find_runner(&self, _repo: &str, _name: &str) -> Result<Option<RegisteredRunner>> {
+            Ok(self.existing.lock().unwrap().pop_front().flatten())
+        }
         async fn generate_jit_config(
             &self,
             _repo: &str,
-            _runner_name: &str,
+            runner_name: &str,
             _runner_group_id: u64,
             labels: &[String],
         ) -> Result<JitConfig, JitConfigError> {
             self.labels.lock().unwrap().push(labels.to_vec());
+            if let Some(job_id) = runner_name
+                .strip_prefix("jit-")
+                .or_else(|| runner_name.strip_prefix("runner-"))
+                .and_then(|name| name.split('-').next())
+                .and_then(|id| id.parse().ok())
+            {
+                self.job_labels
+                    .lock()
+                    .unwrap()
+                    .insert(job_id, labels.to_vec());
+            }
             self.responses
                 .lock()
                 .unwrap()
@@ -796,6 +1366,193 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_job_retries_temporary_jit_failure_and_persists_registration() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![
+            Err(JitConfigError::Other(anyhow!("erreur temporaire"))),
+            jit(7),
+        ]);
+        let mgr = manager(&runtime, &registry, 1);
+        let store = Arc::new(JobStore::memory().unwrap());
+        store.enqueue(&job(42)).unwrap();
+        assert!(
+            mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.pending().unwrap().len(), 1);
+        store
+            .set_provisioning("octo/repo", 42, Some(Utc::now().timestamp() - 121))
+            .unwrap();
+
+        let task = {
+            let mgr = mgr.clone();
+            let store = store.clone();
+            tokio::spawn(async move { mgr.process_stored_job_once(&store, "octo/repo", 42).await })
+        };
+        until(|| !runtime.started().is_empty()).await;
+        assert_eq!(
+            store.get("octo/repo", 42).unwrap().unwrap().runner_id,
+            Some(7)
+        );
+        runtime.finish(&runtime.started()[0], 0);
+        assert!(!task.await.unwrap().unwrap());
+        assert_eq!(store.get("octo/repo", 42).unwrap().unwrap().runner_id, None);
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_job_waiting_for_capacity_never_starts() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        let store = Arc::new(JobStore::memory().unwrap());
+        store.enqueue(&job(42)).unwrap();
+        let _permit = mgr.admission.acquire(&job(1).profile, 1).await;
+        let task = {
+            let mgr = mgr.clone();
+            let store = store.clone();
+            tokio::spawn(async move { mgr.process_stored_job_once(&store, "octo/repo", 42).await })
+        };
+        tokio::task::yield_now().await;
+        store.finish("octo/repo", 42).unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(task.await.unwrap().unwrap());
+        assert!(runtime.started().is_empty());
+        assert!(registry.labels.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncertain_jit_registration_is_reconciled_before_retry() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![jit(8)]);
+        registry
+            .existing
+            .lock()
+            .unwrap()
+            .push_back(Some(RegisteredRunner {
+                id: 7,
+                available: true,
+            }));
+        let mgr = manager(&runtime, &registry, 1);
+        let store = Arc::new(JobStore::memory().unwrap());
+        store.enqueue(&job(42)).unwrap();
+        let task = {
+            let mgr = mgr.clone();
+            let store = store.clone();
+            tokio::spawn(async move { mgr.process_stored_job_once(&store, "octo/repo", 42).await })
+        };
+        until(|| !runtime.started().is_empty()).await;
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+        runtime.finish(&runtime.started()[0], 0);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            registry.deleted(),
+            [("octo/repo".to_owned(), 7), ("octo/repo".to_owned(), 8)]
+        );
+    }
+
+    #[tokio::test]
+    async fn recovered_registration_cleanup_is_persisted_and_retried() {
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "orphan".into(),
+                labels: HashMap::from([
+                    (JOB_ID_LABEL.into(), "42".into()),
+                    (REPO_LABEL.into(), "octo/repo".into()),
+                    (RUNNER_ID_LABEL.into(), "7".into()),
+                    (
+                        DEADLINE_LABEL.into(),
+                        (Utc::now().timestamp() - 1).to_string(),
+                    ),
+                ]),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: true,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        let store = JobStore::memory().unwrap();
+        store.enqueue(&job(42)).unwrap();
+        store.set_runner_id("octo/repo", 42, Some(7)).unwrap();
+        store.finish("octo/repo", 42).unwrap();
+        assert!(
+            !mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .unwrap()
+        );
+        until(|| !runtime.removed().is_empty()).await;
+        assert_eq!(store.cleanups().unwrap(), [("octo/repo".to_owned(), 7)]);
+        mgr.cleanup_recovered(&store).await.unwrap();
+        assert!(store.cleanups().unwrap().is_empty());
+        assert!(
+            mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get("octo/repo", 42).unwrap().unwrap().runner_id, None);
+    }
+
+    #[tokio::test]
+    async fn finished_job_reconciles_a_lost_jit_response() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![]);
+        registry
+            .existing
+            .lock()
+            .unwrap()
+            .push_back(Some(RegisteredRunner {
+                id: 7,
+                available: true,
+            }));
+        let mgr = manager(&runtime, &registry, 1);
+        let store = JobStore::memory().unwrap();
+        store.enqueue(&job(42)).unwrap();
+        store
+            .set_provisioning("octo/repo", 42, Some(Utc::now().timestamp()))
+            .unwrap();
+        store.finish("octo/repo", 42).unwrap();
+        assert_eq!(store.pending().unwrap().len(), 1);
+        assert!(
+            mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .unwrap()
+        );
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+        assert!(store.pending().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncertain_container_creation_waits_before_discarding_registration() {
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        let store = JobStore::memory().unwrap();
+        store.enqueue(&job(42)).unwrap();
+        store.set_runner_id("octo/repo", 42, Some(7)).unwrap();
+        store
+            .set_container_since("octo/repo", 42, Some(Utc::now().timestamp()))
+            .unwrap();
+        store.finish("octo/repo", 42).unwrap();
+        assert!(
+            !mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .unwrap()
+        );
+        assert!(registry.deleted().is_empty());
+        store
+            .set_container_since("octo/repo", 42, Some(Utc::now().timestamp() - 121))
+            .unwrap();
+        assert!(
+            mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .unwrap()
+        );
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+    }
+    #[tokio::test]
     async fn runs_job_to_completion_and_removes_container() {
         let runtime = Arc::new(MockRuntime::default());
         let registry = MockRegistry::with(vec![jit(7)]);
@@ -816,8 +1573,7 @@ mod tests {
         runtime.finish("gh-runner-42", 0);
         task.await.unwrap();
         assert_eq!(runtime.removed(), ["gh-runner-42"]);
-        // Un runner JIT terminé se désenregistre seul : rien à supprimer côté GitHub.
-        assert_eq!(registry.deleted(), Vec::<(String, u64)>::new());
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
     #[tokio::test]
@@ -843,7 +1599,7 @@ mod tests {
         mgr.run_job(job(1)).await;
 
         assert_eq!(runtime.removed(), ["gh-runner-1"]);
-        assert_eq!(registry.deleted(), Vec::<(String, u64)>::new());
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
     #[tokio::test]
@@ -861,6 +1617,67 @@ mod tests {
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
 
+    #[tokio::test]
+    async fn create_failure_never_removes_an_existing_container_by_name() {
+        let runtime = Arc::new(MockRuntime {
+            fail_create: true,
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(7)]);
+        manager(&runtime, &registry, 1).run_job(job(1)).await;
+        assert!(runtime.removed().is_empty());
+        assert!(registry.deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn created_container_is_supervised_and_removed_by_id() {
+        let runtime = Arc::new(MockRuntime {
+            created_id: Some("docker-id".into()),
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(7)]);
+        runtime.finish("docker-id", 0);
+        manager(&runtime, &registry, 1).run_job(job(1)).await;
+        assert_eq!(runtime.removed(), ["docker-id"]);
+
+        let runtime = Arc::new(MockRuntime {
+            fail_start: true,
+            created_id: Some("docker-id".into()),
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![jit(8)]);
+        manager(&runtime, &registry, 1).run_job(job(2)).await;
+        assert_eq!(runtime.removed(), ["docker-id"]);
+    }
+
+    #[tokio::test]
+    async fn recovered_runner_uses_persisted_deadline_and_registration() {
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "recovered".into(),
+                labels: HashMap::from([
+                    (REPO_LABEL.into(), "octo/repo".into()),
+                    (RUNNER_ID_LABEL.into(), "7".into()),
+                    (
+                        DEADLINE_LABEL.into(),
+                        (Utc::now().timestamp() - 1).to_string(),
+                    ),
+                ]),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: true,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        for handle in mgr.recover_containers().await.unwrap() {
+            handle.await.unwrap();
+        }
+        assert_eq!(runtime.removed(), ["recovered"]);
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn timed_out_runner_is_destroyed_and_unregistered() {
         let runtime = Arc::new(MockRuntime::default());
@@ -872,6 +1689,33 @@ mod tests {
 
         assert_eq!(runtime.removed(), ["gh-runner-1"]);
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn temporary_wait_error_does_not_destroy_a_running_container() {
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "runner".into(),
+                labels: HashMap::new(),
+                image: None,
+                image_id: None,
+                running: true,
+            }],
+            wait_failures: Mutex::new(1),
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        let task = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.supervise("runner", Duration::from_secs(60)).await })
+        };
+        until(|| *runtime.listed.lock().unwrap() > 0).await;
+        assert!(runtime.removed().is_empty());
+        runtime.finish("runner", 0);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(task.await.unwrap().unwrap(), Outcome::Exited));
+        assert_eq!(runtime.removed(), ["runner"]);
     }
 
     #[tokio::test]

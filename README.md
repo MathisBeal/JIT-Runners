@@ -22,6 +22,8 @@ Le nombre de runners simultanés est limité, les jobs excédentaires sont mis e
 | Timeout | Conteneur détruit après `runners.timeout_minutes`, runner désenregistré de GitHub |
 | Échec de démarrage | Conteneur supprimé et enregistrement du runner nettoyé côté GitHub |
 | Redémarrage | Les conteneurs encore actifs sont repris, les conteneurs terminés sont supprimés |
+| File des jobs | SQLite persistante, déduplication et nouvelles tentatives après erreur |
+| Réconciliation | Recherche des jobs en attente sur GitHub au démarrage puis toutes les cinq minutes |
 | Arrêt | Arrêt propre sur `SIGTERM` / `Ctrl+C` |
 
 Endpoints HTTP :
@@ -51,6 +53,8 @@ reste dans un fichier PEM séparé.
 | `github.private_key_path` | `/opt/github-orchestrator/private-key.pem` | Chemin de la clé privée |
 | `github.api_url` | `https://api.github.com` | URL de l'API GitHub |
 | `server.bind_addr` | `127.0.0.1:8000` | Adresse d'écoute |
+| `queue.database_path` | `/var/lib/gh-jit-orchestrator/jobs.sqlite3` | Base SQLite persistante des jobs et nettoyages |
+| `queue.reconcile_minutes` | `5` | Intervalle entre les recherches de jobs sur GitHub |
 | `runners.max_concurrent` | `2` | Runners simultanés maximum |
 | `runners.group_id` | `1` | Groupe de runners |
 | `runners.memory_mb` | `4096` | Limite mémoire par runner, en Mio |
@@ -63,7 +67,7 @@ reste dans un fichier PEM séparé.
 | `profiles.<label>.memory_mb` | `runners.memory_mb` | Limite mémoire d'un runner de ce profil, en Mio |
 | `profiles.<label>.work_tmpfs_size` | `runners.work_tmpfs_size` | Taille du tmpfs pour ce profil ; `"0"` le désactive |
 | `profiles.<label>.exclusive` | `false` | N'exécute ce profil qu'en l'absence de tout autre runner géré |
-| `logs.directory` | `logs` | Répertoire des fichiers de logs |
+| `logs.directory` | `/var/log/gh-jit-orchestrator` | Répertoire des fichiers de logs |
 | `logs.retention_days` | `7` | Nombre de jours de logs conservés |
 | `logs.level` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
@@ -78,6 +82,11 @@ stockage Docker à la place, configurez :
 work_tmpfs_size = "0"
 ```
 
+Une taille non nulle est un entier d'octets, éventuellement suivi de `K`, `M` ou `G`
+(par exemple `"2G"`), ou un pourcentage entier de 1 à 100 (par exemple `"25%"`).
+Le pourcentage est calculé par Linux sur la mémoire physique de l'hôte ; la limite mémoire Docker
+du runner reste applicable.
+
 Le dossier utilise alors la couche inscriptible du conteneur, sauf si l'image ou Docker y prévoit
 un autre montage. Cette couche est supprimée avec le conteneur. Prévoyez suffisamment d'espace
 disque pour les builds simultanés (jusqu'à `runners.max_concurrent` fois la taille d'un build,
@@ -91,15 +100,33 @@ Les logs sont écrits à la fois :
 - dans `logs.directory/gh-jit-orchestrator.AAAA-MM-JJ.log`, avec une rotation quotidienne
   et une rétention définie par `logs.retention_days`.
 
+Les fichiers expirés sont purgés au démarrage puis toutes les heures, d'après leur dernière
+écriture. Une interruption du service ou une erreur de suppression peut retarder la purge.
+
 Les logs propres aux conteneurs Docker sont gérés par le démon Docker
 (voir [`deploy/docker-daemon.json`](deploy/docker-daemon.json) pour limiter leur taille).
 
 La commande `verify` n'écrit ses logs que dans la console.
 
+La file est enregistrée avant l'acquittement du webhook. Les événements `in_progress` et
+`completed` empêchent un job en attente de démarrer. Les erreurs temporaires sont retentées ;
+une recherche périodique sur GitHub retrouve aussi les jobs dont le webhook a été manqué.
+La réconciliation exige l'accès Actions en lecture sur les dépôts de l'installation. Les erreurs
+et limites API sont journalisées : vérifiez les logs, notamment en cas de restriction d'accès.
+Augmentez `queue.reconcile_minutes` si le nombre de dépôts et de workflows rend les appels trop
+nombreux pour le quota de l'API GitHub ; les webhooks reçus restent traités immédiatement.
+Le fichier SQLite et son verrou doivent être conservés sur un système de fichiers local fiable.
+Une seule instance peut utiliser la même base. Les entrées terminées sont conservées au moins
+30 jours pour la déduplication, puis purgées si aucun nettoyage n'est en attente. La base doit être
+surveillée et sauvegardée avec les autres données du service.
+Si une réponse de création GitHub ou Docker est perdue, le service recherche l'objet créé avant
+de réessayer et attend au moins 120 secondes avant de conclure à son absence. Ce délai réduit
+les doublons, mais ne peut pas les exclure si une opération distante apparaît plus tard.
+
 ## Utilisation
 
 ```sh
-# Vérifie configuration, clé privée, authentification GitHub et Docker
+# Vérifie la configuration, les accès GitHub en lecture et Docker
 gh-jit-orchestrator verify
 
 # Démarre le serveur
@@ -137,10 +164,17 @@ avertissement. Les labels sont comparés sans tenir compte de la casse. En mode 
 chaque runner est enregistré avec `self-hosted`, `linux`, le label du profil choisi et tous ses
 alias. Les noms et alias doivent être uniques entre tous les profils, même sans distinction de
 casse ; `self-hosted` et `linux` sont réservés. Un profil accepte jusqu'à 97 alias.
+Tout autre label demandé par un job doit être déclaré comme label ou alias du profil : par exemple,
+`[jit, gpu]` est ignoré avec un avertissement si `gpu` n'est pas un alias de `jit`. Déclarez aussi
+les labels d'architecture utilisés, comme `x64`, en alias. Ne déclarez une capacité que si l'image
+et l'hôte la fournissent réellement.
 La commande `verify` vérifie notamment ces règles et les expressions cron.
+Elle vérifie aussi la lecture des workflows et runners des dépôts accessibles, mais ne peut pas
+confirmer la permission Administration en écriture sans créer de runner.
 Deux profils ne peuvent pas utiliser la même référence d'image : utilisez des alias pour proposer
 plusieurs labels pour une même image. La configuration est refusée par `verify` et `serve` en cas
-de doublon. Les références sont comparées telles qu'elles sont écrites ; deux tags distincts restent
+de doublon. Les références Docker Hub équivalentes, comme `ubuntu`, `ubuntu:latest` et
+`docker.io/library/ubuntu:latest`, sont considérées identiques ; deux tags distincts restent
 autorisés, même s'ils pointent actuellement vers la même image.
 
 Les limites propres à un profil sont facultatives. La limite globale `runners.max_concurrent`
@@ -155,6 +189,11 @@ redémarrage comptent aussi dans les limites ; si leur profil ne peut pas être 
 considérés comme exclusifs jusqu'à leur fin. Si la suppression d'un conteneur échoue, sa place reste
 occupée et la suppression est réessayée. L'exclusivité ne s'applique pas aux autres services ou
 conteneurs Docker et suppose une seule instance de l'orchestrateur.
+
+Les nouveaux conteneurs conservent leur échéance et l'identifiant du runner GitHub : après un
+redémarrage, leur timeout restant est respecté et le runner est désenregistré si nécessaire.
+Pour les anciens conteneurs sans ces informations, le timeout repart au redémarrage et le
+désenregistrement automatique n'est pas possible ; un avertissement est émis.
 
 La limite mémoire Docker n'est pas une réservation : dimensionnez la RAM disponible pour les
 runners susceptibles de tourner ensemble, leurs tmpfs et le système.
@@ -188,7 +227,8 @@ Dans *Settings → Developer settings → GitHub Apps → New GitHub App* (de vo
 
 1. **Webhook URL** : `https://<votre-domaine>/webhook`.
 2. **Webhook secret** : générez une valeur aléatoire (`openssl rand -hex 32`) et notez-la.
-3. **Repository permissions** : *Administration* → **Read and write** (création des runners JIT).
+3. **Repository permissions** : *Administration* → **Read and write** (création des runners JIT)
+   et *Actions* → **Read-only** (état des jobs et réconciliation).
 4. **Subscribe to events** : cochez **Workflow job**.
 5. Créez l'App, puis notez l'**App ID** et générez une **clé privée** (fichier `.pem`).
 6. *Install App* sur les dépôts concernés. L'**Installation ID** est le nombre à la fin de l'URL
@@ -271,8 +311,9 @@ Les runners en cours d'exécution ne sont pas interrompus : ils sont repris au r
 
 Pensez à consulter le [CHANGELOG](CHANGELOG.md) et `config.example.toml` pour les nouvelles options.
 
-L'unité systemd autorise l'écriture dans `/var/log/gh-jit-orchestrator`. Pour un autre répertoire
-de logs, adaptez les droits et la configuration de protection systemd du service.
+L'unité systemd autorise l'écriture dans `/var/log/gh-jit-orchestrator` et
+`/var/lib/gh-jit-orchestrator`. Pour d'autres chemins de logs ou de base SQLite, adaptez les droits
+et la configuration de protection systemd du service.
 
 ### Désinstallation
 
@@ -282,6 +323,9 @@ sudo rm /etc/systemd/system/gh-jit-orchestrator.service && sudo systemctl daemon
 sudo rm -rf /opt/github-orchestrator /var/log/gh-jit-orchestrator
 sudo userdel github-orchestrator
 ```
+
+La base `/var/lib/gh-jit-orchestrator` est conservée ; supprimez-la séparément si vous ne souhaitez
+pas conserver la file ni l'historique de déduplication.
 
 ## Développement
 

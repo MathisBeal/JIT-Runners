@@ -21,6 +21,7 @@ TimeoutStopSec=30
 
 # Crée /var/log/gh-jit-orchestrator avec les bons droits
 LogsDirectory=gh-jit-orchestrator
+StateDirectory=gh-jit-orchestrator
 
 # Durcissement systemd
 ProtectSystem=strict
