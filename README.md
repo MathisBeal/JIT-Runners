@@ -1,154 +1,114 @@
-# gh-jit-orchestrator
+# YEET Runner
 
-Orchestrateur de runners GitHub Actions **éphémères** basés sur la
-[configuration JIT](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-a-repository).
+<p align="center">
+  <img src="assets/yeet-runner-logo.png" alt="Logo YEET Runner" width="160">
+</p>
 
-À chaque événement `workflow_job` en statut `queued` portant le label configuré (`jit` par défaut),
-l'orchestrateur :
+**Des runners GitHub Actions à usage unique, lancés dans Docker à la demande.**
 
-1. génère une configuration JIT via une GitHub App ;
-2. lance un conteneur Docker isolé exécutant le runner (une seule exécution de job) ;
-3. attend la fin du conteneur puis le supprime.
+YEET Runner écoute les webhooks GitHub Actions. Lorsqu'un job demande un profil configuré,
+il crée un runner [just-in-time (JIT)](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-a-repository)
+dans un conteneur Docker. Le runner exécute un seul job, puis son conteneur est supprimé.
+Les jobs excédentaires attendent dans une file persistante.
 
-Le nombre de runners simultanés est limité, les jobs excédentaires sont mis en file d'attente.
+<p align="center">
+  <img src="assets/yeet-runner.png" alt="Illustration de runners jetables dans des cartons" width="520">
+</p>
+
+## En bref
+
+- **À la demande** : un runner éphémère par job, sans runner permanent à maintenir.
+- **Plusieurs profils** : une image, des alias et des limites de ressources par profil.
+- **Maîtrise des ressources** : limite globale, limite par profil et exécution exclusive optionnelle.
+- **Reprise** : file SQLite persistante, reprise des conteneurs et réconciliation des jobs GitHub.
+- **Exploitation** : logs console et fichiers avec rétention, sondes HTTP et service systemd.
+- **Images** : téléchargement si absentes et rafraîchissement planifié facultatif.
+
+Le webhook est authentifié par signature HMAC. Les conteneurs ont une limite mémoire sans swap,
+`no-new-privileges` et aucune capacité Linux. **Ces mesures ne constituent pas une isolation
+complète contre du code hostile** : réservez le service aux dépôts et workflows de confiance,
+idéalement sur une machine dédiée. L'utilisateur du service appartient au groupe `docker`,
+ce qui lui donne un accès équivalent à root sur l'hôte.
 
 ## Fonctionnement
 
-| Élément | Comportement |
-|---|---|
-| Sécurité webhook | Signature `X-Hub-Signature-256` vérifiée (HMAC SHA-256, temps constant) |
-| Token GitHub | Token d'installation mis en cache ~50 min |
-| Isolation | `cap_drop=ALL`, `no-new-privileges`, limite mémoire stricte (sans swap), `_work` en tmpfs |
-| Timeout | Conteneur détruit après `RUNNER_TIMEOUT_MINUTES`, runner désenregistré de GitHub |
-| Échec de démarrage | Conteneur supprimé et enregistrement du runner nettoyé côté GitHub |
-| Redémarrage | Les conteneurs encore actifs sont repris, les conteneurs terminés sont supprimés |
-| Arrêt | Arrêt propre sur `SIGTERM` / `Ctrl+C` |
+1. Un workflow demande un label, par exemple `yeet`.
+2. GitHub envoie un événement `workflow_job` signé à YEET Runner.
+3. Le job est enregistré dans SQLite ; dès qu'une place est disponible, YEET Runner demande
+   une configuration JIT à la GitHub App et démarre le conteneur du profil correspondant.
+4. Le runner traite un job, puis le conteneur et son enregistrement GitHub sont nettoyés.
 
-Endpoints HTTP :
+En cas d'arrêt ou de webhook manqué, le service reprend les conteneurs et recherche périodiquement
+les jobs en attente sur GitHub. Les erreurs temporaires sont retentées ; cette approche ne garantit
+pas une exécution exactement une fois. Voir [Exploitation](docs/operations.md).
 
-- `POST /webhook` : réception des webhooks GitHub ;
-- `GET /healthz` : sonde de santé.
+## Installation
 
-## Prérequis
+### Prérequis
 
-- un serveur Linux x86_64 avec systemd (glibc ≥ 2.35 : Debian 12+, Ubuntu 22.04+, RHEL 10+…) ;
-- [Docker Engine](https://docs.docker.com/engine/install/) ;
-- une URL HTTPS publique joignable par GitHub (reverse proxy vers `127.0.0.1:8000`) ;
-- une GitHub App (voir ci-dessous).
-
-## Configuration
-
-Toutes les options sont lisibles depuis l'environnement, un fichier `.env` dans le répertoire
-courant, ou en argument (`gh-jit-orchestrator serve --help`). Voir [`.env.example`](.env.example).
-
-| Variable | Défaut | Description |
-|---|---|---|
-| `WEBHOOK_SECRET` | *(obligatoire)* | Secret du webhook GitHub |
-| `GITHUB_APP_ID` | *(obligatoire)* | ID (ou Client ID) de la GitHub App |
-| `GITHUB_INSTALLATION_ID` | *(obligatoire)* | ID d'installation de la GitHub App |
-| `PRIVATE_KEY_PATH` | `/opt/github-orchestrator/private-key.pem` | Clé privée de la GitHub App |
-| `GITHUB_API_URL` | `https://api.github.com` | URL de l'API (GitHub Enterprise Server) |
-| `BIND_ADDR` | `127.0.0.1:8000` | Adresse d'écoute |
-| `MAX_CONCURRENT_RUNNERS` | `2` | Runners simultanés maximum |
-| `RUNNER_IMAGE` | `ghcr.io/actions/actions-runner:latest` | Image du runner (téléchargée au démarrage si absente) |
-| `JOB_LABEL` | `jit` | Label de job déclenchant un runner |
-| `RUNNER_LABELS` | `self-hosted,linux,jit` | Labels des runners créés |
-| `RUNNER_GROUP_ID` | `1` | Groupe de runners |
-| `RUNNER_MEMORY_MB` | `4096` | Limite mémoire d'un runner |
-| `RUNNER_WORK_TMPFS_SIZE` | `2G` | Taille du tmpfs de travail |
-| `RUNNER_TIMEOUT_MINUTES` | `360` | Durée de vie maximale d'un runner |
-| `LOG_DIR` | `logs` | Répertoire des fichiers de logs |
-| `LOG_RETENTION_DAYS` | `7` | Nombre de jours de logs conservés |
-| `LOG_LEVEL` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), ex. `info,tower_http=debug` |
-
-## Logs
-
-Les logs sont écrits à la fois :
-
-- sur la sortie standard (donc dans `journalctl -u gh-jit-orchestrator` sous systemd) ;
-- dans `LOG_DIR/gh-jit-orchestrator.AAAA-MM-JJ.log`, avec une rotation quotidienne.
-  Seuls les `LOG_RETENTION_DAYS` fichiers les plus récents sont conservés.
-
-Les logs propres aux conteneurs Docker sont gérés par le démon Docker
-(voir [`deploy/docker-daemon.json`](deploy/docker-daemon.json) pour limiter leur taille).
-
-La commande `verify` n'écrit ses logs que dans la console.
-
-## Utilisation
-
-```sh
-# Vérifie configuration, clé privée, authentification GitHub et Docker
-gh-jit-orchestrator verify
-
-# Démarre le serveur
-gh-jit-orchestrator serve
-```
-
-Exemple de workflow ciblant ces runners : [`.github/workflows/test-jit.yml`](.github/workflows/test-jit.yml).
-
-## Mise en place
+- Un serveur Linux x86_64 avec systemd et glibc ≥ 2.35, par exemple Debian 12 ou Ubuntu 22.04.
+- [Docker Engine](https://docs.docker.com/engine/install/) et une machine dimensionnée pour les jobs.
+- Un nom de domaine et un reverse proxy HTTPS accessibles par GitHub.
+- Une GitHub App installée sur les dépôts autorisés.
 
 ### 1. Créer la GitHub App
 
-Dans *Settings → Developer settings → GitHub Apps → New GitHub App* (de votre compte ou de l'organisation) :
+Dans **Settings → Developer settings → GitHub Apps → New GitHub App** :
 
-1. **Webhook URL** : `https://<votre-domaine>/webhook`.
-2. **Webhook secret** : générez une valeur aléatoire (`openssl rand -hex 32`) et notez-la.
-3. **Repository permissions** : *Administration* → **Read and write** (création des runners JIT).
-4. **Subscribe to events** : cochez **Workflow job**.
-5. Créez l'App, puis notez l'**App ID** et générez une **clé privée** (fichier `.pem`).
-6. *Install App* sur les dépôts concernés. L'**Installation ID** est le nombre à la fin de l'URL
-   de la page d'installation (`https://github.com/settings/installations/<ID>`).
+1. Renseignez l'URL du webhook : `https://<votre-domaine>/webhook`.
+2. Générez un secret avec `openssl rand -hex 32` et renseignez-le comme **Webhook secret**.
+3. Accordez les permissions de dépôt **Administration: Read and write** et **Actions: Read-only**.
+4. Abonnez l'App à l'événement **Workflow job**.
+5. Créez l'App, notez son **App ID** et générez une clé privée PEM.
+6. Installez l'App sur les dépôts concernés et notez l'**Installation ID**, indiqué à la fin de
+   l'URL de sa page d'installation.
 
-### 2. Installer sur le serveur
+Limitez l'installation et les permissions de l'App aux dépôts nécessaires. Conservez le secret
+et la clé privée de manière sécurisée.
 
-Téléchargez la dernière archive depuis la page
-[Releases](https://github.com/MathisBeal/JIT-Runners/releases/latest), puis :
+### 2. Télécharger et installer
+
+Choisissez une version sur la page [Releases](https://github.com/MathisBeal/YEET-Runner/releases)
+et remplacez `vX.Y.Z` ci-dessous par son tag :
 
 ```sh
-VERSION=v0.2.0   # à adapter
-NAME=gh-jit-orchestrator-${VERSION}-x86_64-linux
-curl -fLO "https://github.com/MathisBeal/JIT-Runners/releases/download/${VERSION}/${NAME}.tar.gz"
-curl -fLO "https://github.com/MathisBeal/JIT-Runners/releases/download/${VERSION}/${NAME}.tar.gz.sha256"
+VERSION=vX.Y.Z
+NAME=yeet-runner-${VERSION}-x86_64-linux
+curl -fLO "https://github.com/MathisBeal/YEET-Runner/releases/download/${VERSION}/${NAME}.tar.gz"
+curl -fLO "https://github.com/MathisBeal/YEET-Runner/releases/download/${VERSION}/${NAME}.tar.gz.sha256"
 sha256sum -c "${NAME}.tar.gz.sha256"
 tar -xzf "${NAME}.tar.gz"
 sudo "./${NAME}/install.sh"
 ```
 
-L'archive contient :
-
-| Fichier | Rôle |
-|---|---|
-| `gh-jit-orchestrator` | Le binaire |
-| `install.sh` | Script d'installation / de mise à jour |
-| `gh-jit-orchestrator.service` | Unité systemd |
-| `docker-daemon.json` | Rotation des logs des conteneurs Docker |
-| `env.example` | Modèle de configuration |
-| `README.md`, `CHANGELOG.md` | Documentation |
-
-Le script `install.sh` :
-
-- crée l'utilisateur système `github-orchestrator` et l'ajoute au groupe `docker` ;
-- installe le binaire dans `/opt/github-orchestrator` ;
-- crée `/opt/github-orchestrator/.env` depuis le modèle **s'il n'existe pas** ;
-- installe et recharge l'unité systemd `gh-jit-orchestrator` ;
-- installe `/etc/docker/daemon.json` **s'il n'existe pas** (sinon, à fusionner à la main) ;
-- redémarre le service s'il tournait déjà (mise à jour).
+Le script installe le binaire et le service, crée l'utilisateur `yeet-runner` et prépare les
+répertoires de configuration, de logs et de données. Il ne remplace pas une configuration
+existante. S'il installe ou propose de modifier la configuration Docker pour la rotation des logs,
+suivez son avertissement avant de redémarrer Docker.
 
 ### 3. Configurer et démarrer
 
-```sh
-sudo nano /opt/github-orchestrator/.env      # WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID
-sudo install -o github-orchestrator -g github-orchestrator -m 600 \
-    private-key.pem /opt/github-orchestrator/private-key.pem
+Renseignez le secret, l'App ID, l'Installation ID et le profil dans
+`/opt/yeet-runner/config.toml`. Le modèle complet est disponible dans
+[`config.example.toml`](config.example.toml).
 
-cd /opt/github-orchestrator && sudo -u github-orchestrator ./gh-jit-orchestrator verify
-sudo systemctl enable --now gh-jit-orchestrator
+```sh
+sudo nano /opt/yeet-runner/config.toml
+sudo install -o yeet-runner -g yeet-runner -m 600 \
+    private-key.pem /opt/yeet-runner/private-key.pem
+
+cd /opt/yeet-runner && sudo -u yeet-runner ./yeet-runner verify
+sudo systemctl enable --now yeet-runner
 ```
+
+La configuration contient le secret : gardez-la en mode `600` et ne la commitez pas.
+`verify` contrôle notamment la configuration, les accès GitHub en lecture et Docker ; il ne peut
+pas confirmer la permission Administration en écriture sans créer de runner.
 
 ### 4. Exposer le webhook
 
-Le serveur n'écoute qu'en local. Exemple avec [Caddy](https://caddyserver.com/) (HTTPS automatique) :
+Par défaut, le service écoute uniquement sur `127.0.0.1:8000`. Exemple avec
+[Caddy](https://caddyserver.com/) :
 
 ```caddyfile
 runners.example.com {
@@ -156,77 +116,41 @@ runners.example.com {
 }
 ```
 
-Dans la GitHub App, l'onglet *Advanced → Recent Deliveries* permet de vérifier la réception
-(le `ping` initial doit répondre `200`).
+Configurez le DNS et Caddy pour le domaine utilisé dans la GitHub App. Une fois le service
+accessible, vérifiez les livraisons dans **Advanced → Recent Deliveries** de l'App ; si nécessaire,
+renvoyez le `ping` et vérifiez qu'il reçoit `200`.
 
-### 5. Tester
+### 5. Lancer un job
 
-Lancez manuellement le workflow [`test-jit.yml`](.github/workflows/test-jit.yml) depuis l'onglet *Actions*,
-et suivez les logs :
+Avec le profil `[profiles.yeet]` fourni dans l'exemple :
 
-```sh
-journalctl -u gh-jit-orchestrator -f
-# ou : tail -f /var/log/gh-jit-orchestrator/*.log
+```yaml
+jobs:
+  build:
+    runs-on: [self-hosted, linux, yeet]
+    steps:
+      - run: echo "Bonjour depuis un runner éphémère"
 ```
 
-### Mise à jour
-
-Téléchargez la nouvelle archive et relancez `sudo ./install.sh` : le binaire et l'unité systemd
-sont remplacés, `.env` et la clé privée sont conservés, et le service est redémarré.
-Les runners en cours d'exécution ne sont pas interrompus : ils sont repris au redémarrage.
-
-Pensez à consulter le [CHANGELOG](CHANGELOG.md) et `env.example` pour les nouvelles options.
-
-### Désinstallation
+Ajoutez ce job à un workflow de l'un des dépôts accessibles à l'App, puis consultez les logs :
 
 ```sh
-sudo systemctl disable --now gh-jit-orchestrator
-sudo rm /etc/systemd/system/gh-jit-orchestrator.service && sudo systemctl daemon-reload
-sudo rm -rf /opt/github-orchestrator /var/log/gh-jit-orchestrator
-sudo userdel github-orchestrator
+journalctl -u yeet-runner -f
 ```
 
-## Développement
+Les labels demandés doivent correspondre à un seul profil et à ses alias. Par exemple,
+`[yeet, gpu]` est ignoré si `gpu` n'est pas déclaré comme alias du profil `yeet`.
+Ne demandez que des capacités réellement disponibles dans l'image et sur l'hôte.
+GitHub peut choisir tout runner possédant **tous** les labels demandés : réservez donc le label
+`yeet` à ces runners. Un job demandant seulement `[self-hosted, linux]` peut aussi utiliser un
+runner YEET disponible, même s'il n'a pas déclenché sa création.
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-./deploy/test-install.sh   # teste le remplacement atomique du binaire par install.sh
-cargo run -- serve   # lit la configuration dans ./.env
-```
+## Documentation
 
-### Branches
+- [Configuration](docs/configuration.md) : options TOML, profils, alias, mémoire, tmpfs et images.
+- [Exploitation](docs/operations.md) : santé, logs, file persistante, mises à jour et désinstallation.
+- [Développement et releases](docs/development.md) : tests, branches et publication.
+- [Historique des versions](CHANGELOG.md).
 
-- `develop` : branche d'intégration. Les branches de travail (`feat/…`, `fix/…`) y sont fusionnées
-  par PR, de préférence en *squash merge* avec un titre de PR au format Conventional Commits.
-- `main` : branche de release. Elle ne reçoit que des PR `develop` → `main` (en *merge commit*,
-  pas en squash, pour que release-please voie chaque commit) et les PR de release.
-- Après chaque release, réintégrez `main` dans `develop` (`git switch develop && git merge main`)
-  pour récupérer le commit de version et le changelog.
-
-### Commits et releases
-
-Les releases sont entièrement automatisées par [release-please](https://github.com/googleapis/release-please)
-([`.github/workflows/release.yml`](.github/workflows/release.yml)) :
-
-1. Les commits arrivant sur `main` doivent suivre [Conventional Commits](https://www.conventionalcommits.org/fr/) :
-   - `fix: …` → version corrective (`0.2.0` → `0.2.1`) ;
-   - `feat: …` → nouvelle version mineure (`0.2.0` → `0.3.0`) ;
-   - `feat!: …` ou un pied de commit `BREAKING CHANGE:` → changement incompatible
-     (version mineure tant que le projet est en `0.x`, majeure ensuite) ;
-   - `docs:`, `refactor:`, `perf:`, `deps:` apparaissent dans le changelog ;
-     `chore:`, `ci:`, `test:`, `style:`, `build:` n'y apparaissent pas.
-   En cas de *squash merge*, c'est le titre de la PR qui compte.
-2. release-please maintient une PR « chore(main): release x.y.z » qui met à jour
-   [`CHANGELOG.md`](CHANGELOG.md), la version de `Cargo.toml` et `Cargo.lock`.
-3. Au merge de cette PR, il crée le tag `vx.y.z` et la release GitHub ; le workflow compile alors
-   le binaire et y attache l'archive `.tar.gz` et sa somme SHA-256.
-
-Configuration du dépôt GitHub requise :
-
-- *Settings → Actions → General → Workflow permissions* : choisir **Read and write permissions**
-  et cocher **Allow GitHub Actions to create and approve pull requests**.
-- Optionnel : les PR créées avec le `GITHUB_TOKEN` ne déclenchent pas la CI. Pour que la CI tourne
-  sur la PR de release, ajoutez un secret `RELEASE_PLEASE_TOKEN` (PAT *fine-grained* avec les
-  permissions *Contents* et *Pull requests* en écriture sur ce dépôt).
+La commande `yeet-runner --config <chemin> verify` permet de vérifier un autre fichier de
+configuration ; `yeet-runner --config <chemin> serve` démarre le service avec ce fichier.

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Installe ou met à jour gh-jit-orchestrator en service systemd.
+# Installe ou met à jour yeet-runner en service systemd.
 # À lancer en root depuis le dossier extrait de l'archive de release.
 set -euo pipefail
 
-readonly SERVICE=gh-jit-orchestrator
-readonly SERVICE_USER=github-orchestrator
-readonly PREFIX=/opt/github-orchestrator
-readonly LOG_DIR=/var/log/gh-jit-orchestrator
+readonly SERVICE=yeet-runner
+readonly SERVICE_USER=yeet-runner
+readonly PREFIX=/opt/yeet-runner
+readonly LOG_DIR=/var/log/yeet-runner
+readonly STATE_DIR=/var/lib/yeet-runner
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==> Attention :\033[0m %s\n' "$*" >&2; }
@@ -30,7 +31,7 @@ main() {
     command -v systemctl >/dev/null || die "systemd est requis"
     command -v docker >/dev/null || die "Docker est requis : https://docs.docker.com/engine/install/"
     getent group docker >/dev/null || die "le groupe 'docker' est introuvable"
-    for f in "$SERVICE" "$SERVICE.service" docker-daemon.json env.example; do
+    for f in "$SERVICE" "$SERVICE.service" uninstall.sh docker-daemon.json config.example.toml; do
         [[ -f $f ]] || die "fichier '$f' manquant, lancez le script depuis l'archive extraite"
     done
 
@@ -48,15 +49,17 @@ main() {
     info "Installation du binaire dans $PREFIX"
     install -d -o root -g root -m 755 "$PREFIX"
     replace_binary "$SERVICE" "$PREFIX/$SERVICE"
+    install -o root -g root -m 755 uninstall.sh "$PREFIX/uninstall.sh"
     install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$LOG_DIR"
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$STATE_DIR"
 
     first_install=false
-    if [[ ! -f $PREFIX/.env ]]; then
+    if [[ ! -f $PREFIX/config.toml ]]; then
         first_install=true
-        info "Création de $PREFIX/.env à partir du modèle"
-        install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 600 env.example "$PREFIX/.env"
+        info "Création de $PREFIX/config.toml à partir du modèle"
+        install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 600 config.example.toml "$PREFIX/config.toml"
     else
-        info "$PREFIX/.env existant conservé (voir env.example pour les nouvelles options)"
+        info "$PREFIX/config.toml existant conservé (voir config.example.toml pour les nouvelles options)"
     fi
 
     info "Installation du service systemd"
@@ -82,7 +85,7 @@ main() {
     echo
     echo "Étapes suivantes :"
     if $first_install; then
-        echo "  - Renseignez $PREFIX/.env (WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_INSTALLATION_ID)"
+        echo "  - Renseignez $PREFIX/config.toml (secret, App ID et Installation ID)"
     fi
     cat <<EOF
   - Copiez la clé privée de la GitHub App :

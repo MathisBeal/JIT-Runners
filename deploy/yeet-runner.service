@@ -1,28 +1,27 @@
 [Unit]
-Description=GitHub Actions Ephemeral JIT Runner Orchestrator
-Documentation=https://github.com/MathisBeal/JIT-Runners
+Description=YEET Runner - GitHub Actions ephemeral runners
+Documentation=https://github.com/MathisBeal/YEET-Runner
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
 
 [Service]
 Type=simple
-User=github-orchestrator
-Group=github-orchestrator
+User=yeet-runner
+Group=yeet-runner
 # Accès au socket Docker
 SupplementaryGroups=docker
-WorkingDirectory=/opt/github-orchestrator
-EnvironmentFile=/opt/github-orchestrator/.env
-Environment=LOG_DIR=/var/log/gh-jit-orchestrator
-ExecStart=/opt/github-orchestrator/gh-jit-orchestrator serve
+WorkingDirectory=/opt/yeet-runner
+ExecStart=/opt/yeet-runner/yeet-runner serve --config /opt/yeet-runner/config.toml
 Restart=always
 RestartSec=5
 # Laisse le temps de terminer les requêtes en cours ; les runners Docker continuent
 # de tourner et sont repris au prochain démarrage.
 TimeoutStopSec=30
 
-# Crée /var/log/gh-jit-orchestrator avec les bons droits
-LogsDirectory=gh-jit-orchestrator
+# Crée /var/log/yeet-runner avec les bons droits
+LogsDirectory=yeet-runner
+StateDirectory=yeet-runner
 
 # Durcissement systemd
 ProtectSystem=strict

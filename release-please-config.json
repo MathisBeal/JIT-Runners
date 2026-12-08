@@ -3,7 +3,9 @@
   "packages": {
     ".": {
       "release-type": "rust",
-      "package-name": "gh-jit-orchestrator",
+      "package-name": "yeet-runner",
+      "draft": true,
+      "force-tag-creation": true,
       "include-component-in-tag": false,
       "bump-minor-pre-major": true,
       "changelog-path": "CHANGELOG.md",

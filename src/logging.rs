@@ -26,7 +26,7 @@ const PURGE_INTERVAL: Duration = Duration::from_hours(1);
 /// pour garantir l'écriture des derniers logs sur disque.
 pub fn init(cfg: &LogConfig, to_file: bool) -> Result<Option<WorkerGuard>> {
     let filter = EnvFilter::try_new(&cfg.log_level)
-        .with_context(|| format!("LOG_LEVEL invalide : {:?}", cfg.log_level))?;
+        .with_context(|| format!("logs.level invalide : {:?}", cfg.log_level))?;
     let console = fmt::layer().with_ansi(std::io::stdout().is_terminal());
 
     if !to_file {
@@ -45,14 +45,7 @@ pub fn init(cfg: &LogConfig, to_file: bool) -> Result<Option<WorkerGuard>> {
         )
     })?;
 
-    let file_appender = RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix(FILE_PREFIX)
-        .filename_suffix(FILE_SUFFIX)
-        // Borne le nombre de fichiers ; la purge par âge borne leur ancienneté.
-        .max_log_files(cfg.log_retention_days.into())
-        .build(&cfg.log_dir)
-        .context("Impossible d'initialiser l'écriture des logs sur disque")?;
+    let file_appender = file_appender(cfg)?;
     let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
 
     tracing_subscriber::registry()
@@ -64,6 +57,15 @@ pub fn init(cfg: &LogConfig, to_file: bool) -> Result<Option<WorkerGuard>> {
 
     spawn_retention_task(cfg.log_dir.clone(), retention(cfg.log_retention_days));
     Ok(Some(guard))
+}
+
+fn file_appender(cfg: &LogConfig) -> Result<RollingFileAppender> {
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(FILE_PREFIX)
+        .filename_suffix(FILE_SUFFIX)
+        .build(&cfg.log_dir)
+        .context("Impossible d'initialiser l'écriture des logs sur disque")
 }
 
 fn retention(days: u16) -> Duration {
@@ -120,8 +122,18 @@ pub fn purge_old_logs(dir: &Path, retention: Duration) -> io::Result<usize> {
 fn is_log_file(name: &str) -> bool {
     name.strip_prefix(FILE_PREFIX)
         .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|rest| rest.strip_suffix(FILE_SUFFIX))
-        .is_some_and(|date| date.ends_with('.'))
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .is_some_and(|date| {
+            let bytes = date.as_bytes();
+            bytes.len() == 10
+                && bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+                && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+        })
 }
 
 #[cfg(test)]
@@ -144,17 +156,14 @@ mod tests {
     #[test]
     fn purges_only_expired_application_logs() {
         let dir = tempfile::tempdir().unwrap();
-        let today = touch(
-            dir.path(),
-            "gh-jit-orchestrator.2026-12-07.log",
-            Duration::ZERO,
-        );
-        let recent = touch(dir.path(), "gh-jit-orchestrator.2026-12-01.log", 6 * DAY);
-        let expired = touch(dir.path(), "gh-jit-orchestrator.2026-11-30.log", 8 * DAY);
+        let today = touch(dir.path(), "yeet-runner.2026-12-07.log", Duration::ZERO);
+        let recent = touch(dir.path(), "yeet-runner.2026-12-01.log", 6 * DAY);
+        let expired = touch(dir.path(), "yeet-runner.2026-11-30.log", 8 * DAY);
         let foreign = touch(dir.path(), "other.2026-11-01.log", 30 * DAY);
+        let backup = touch(dir.path(), "yeet-runner.backup.log", 30 * DAY);
 
         assert_eq!(purge_old_logs(dir.path(), retention(7)).unwrap(), 1);
-        assert!(today.exists() && recent.exists() && foreign.exists());
+        assert!(today.exists() && recent.exists() && foreign.exists() && backup.exists());
         assert!(!expired.exists());
     }
 
@@ -163,14 +172,10 @@ mod tests {
         // Service arrêté 3 semaines : peu de fichiers, mais tous trop vieux.
         let dir = tempfile::tempdir().unwrap();
         let old = [
-            touch(dir.path(), "gh-jit-orchestrator.2026-11-10.log", 27 * DAY),
-            touch(dir.path(), "gh-jit-orchestrator.2026-11-15.log", 22 * DAY),
+            touch(dir.path(), "yeet-runner.2026-11-10.log", 27 * DAY),
+            touch(dir.path(), "yeet-runner.2026-11-15.log", 22 * DAY),
         ];
-        let current = touch(
-            dir.path(),
-            "gh-jit-orchestrator.2026-12-07.log",
-            Duration::ZERO,
-        );
+        let current = touch(dir.path(), "yeet-runner.2026-12-07.log", Duration::ZERO);
 
         assert_eq!(purge_old_logs(dir.path(), retention(7)).unwrap(), 2);
         assert!(old.iter().all(|p| !p.exists()));
@@ -179,9 +184,24 @@ mod tests {
 
     #[test]
     fn recognizes_only_rotated_log_files() {
-        assert!(is_log_file("gh-jit-orchestrator.2026-12-07.log"));
-        assert!(!is_log_file("gh-jit-orchestrator.log.bak"));
-        assert!(!is_log_file("gh-jit-orchestrator-other.2026-12-07.log"));
+        assert!(is_log_file("yeet-runner.2026-12-07.log"));
+        assert!(!is_log_file("yeet-runner.log.bak"));
+        assert!(!is_log_file("yeet-runner-other.2026-12-07.log"));
         assert!(!is_log_file("notes.log"));
+        assert!(!is_log_file("yeet-runner.backup.log"));
+        assert!(!is_log_file("yeet-runner.2026-02-31.log"));
+    }
+
+    #[test]
+    fn appender_does_not_prune_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = touch(dir.path(), "yeet-runner.backup.log", 30 * DAY);
+        let cfg = LogConfig {
+            log_dir: dir.path().into(),
+            log_retention_days: 1,
+            ..Default::default()
+        };
+        let _appender = file_appender(&cfg).unwrap();
+        assert!(backup.exists());
     }
 }
