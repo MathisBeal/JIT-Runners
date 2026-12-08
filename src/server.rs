@@ -36,6 +36,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     runners.ensure_images().await?;
     // Les tâches de supervision repartent en arrière-plan ; leurs handles ne sont pas nécessaires.
     drop(runners.recover_containers().await?);
+    runners.spawn_refresh_tasks()?;
 
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     tokio::spawn(Arc::clone(&runners).dispatch(jobs_rx));

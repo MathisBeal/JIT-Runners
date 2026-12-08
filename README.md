@@ -57,6 +57,8 @@ reste dans un fichier PEM séparé.
 | `runners.work_tmpfs_size` | `2G` | Taille maximale du tmpfs de travail |
 | `runners.timeout_minutes` | `360` | Durée de vie maximale d'un runner |
 | `profiles.<label>.image` | *(au moins un profil obligatoire)* | Image Docker associée au label |
+| `profiles.<label>.aliases` | `[]` | Autres labels permettant de sélectionner le même profil |
+| `profiles.<label>.refresh_cron` | *(désactivé)* | Planification du pull de l'image en UTC, au format cron à cinq champs |
 | `logs.directory` | `logs` | Répertoire des fichiers de logs |
 | `logs.retention_days` | `7` | Nombre de jours de logs conservés |
 | `logs.level` | `info` | Filtre [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
@@ -93,24 +95,47 @@ Le SI définit les profils autorisés dans le TOML :
 ```toml
 [profiles.jit]
 image = "ghcr.io/actions/actions-runner:latest"
+aliases = ["jit-prod"]
+refresh_cron = "0 3 * * *"
 
 [profiles.jit-rust]
 image = "ghcr.io/example/runner-rust:stable"
 ```
 
 Le workflow choisit exactement un profil, par exemple `runs-on: [self-hosted, linux, jit-rust]`.
+Un alias choisit le même profil : `runs-on: [self-hosted, linux, jit-prod]` utilise ici `jit`.
+On peut aussi demander plusieurs labels d'un même profil.
 Un job sans profil connu est ignoré ; si plusieurs profils sont demandés, il est ignoré avec un
 avertissement. Les labels sont comparés sans tenir compte de la casse. En mode multi-images,
-chaque runner est enregistré avec `self-hosted`, `linux` et le label du profil choisi.
-Les noms de profil `self-hosted` et `linux` sont réservés et refusés.
+chaque runner est enregistré avec `self-hosted`, `linux`, le label du profil choisi et tous ses
+alias. Les noms et alias doivent être uniques entre tous les profils, même sans distinction de
+casse ; `self-hosted` et `linux` sont réservés. Un profil accepte jusqu'à 97 alias.
+La commande `verify` vérifie notamment ces règles et les expressions cron.
+Deux profils ne peuvent pas utiliser la même référence d'image : utilisez des alias pour proposer
+plusieurs labels pour une même image. La configuration est refusée par `verify` et `serve` en cas
+de doublon. Les références sont comparées telles qu'elles sont écrites ; deux tags distincts restent
+autorisés, même s'ils pointent actuellement vers la même image.
 
 Ne demandez pas seulement les labels communs (`self-hosted`, `linux`), car GitHub peut alors attribuer
 le job à n'importe quel runner compatible. Réservez aussi ces labels aux runners appropriés.
 
 Chaque image doit pouvoir exécuter `./run.sh --jitconfig …` depuis son répertoire de travail et
-utiliser `/home/runner/_work`. Les images absentes sont téléchargées au démarrage ; les tags mobiles
-ne sont pas rafraîchis automatiquement. Le téléchargement de registres privés authentifiés n'est pas
-encore pris en charge.
+utiliser `/home/runner/_work`. Les images absentes sont téléchargées au démarrage ; une image déjà
+présente n'est pas actualisée au démarrage.
+
+`refresh_cron` est facultatif. Il utilise cinq champs (`minute heure jour mois jour-de-semaine`),
+en UTC : `0 3 * * *` lance un rafraîchissement chaque jour à 03:00 UTC. Sans ce paramètre, les tags
+mobiles ne sont pas actualisés automatiquement. À l'heure prévue, le service attend la fin des
+runners utilisant l'image avant de lancer un pull ; les nouveaux jobs utilisant cette même référence
+d'image attendent également la fin du rafraîchissement. Si un autre tag pointe vers le même ID
+d'image, ses runners actifs sont aussi attendus. Les jobs utilisant d'autres images peuvent continuer
+pendant cette attente.
+
+Les anciennes images ne sont pas supprimées automatiquement et peuvent occuper de l'espace disque.
+En cas d'échec, l'erreur est journalisée et une nouvelle tentative aura lieu à la prochaine occurrence.
+Les occurrences manquées pendant un arrêt ou pendant l'exécution précédente de la même planification
+ne sont pas rattrapées. Le
+téléchargement de registres privés authentifiés n'est pas encore pris en charge.
 
 ## Mise en place
 

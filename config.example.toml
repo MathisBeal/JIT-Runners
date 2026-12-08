@@ -18,6 +18,8 @@ timeout_minutes = 360
 
 [profiles.jit]
 image = "ghcr.io/actions/actions-runner:latest"
+# aliases = ["jit-prod"]
+# refresh_cron = "0 3 * * *" # Chaque jour à 03:00 UTC
 
 # [profiles.jit-rust]
 # image = "ghcr.io/example/runner-rust:stable"

@@ -38,6 +38,12 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
 
     let runtime = DockerRuntime::new(docker);
     for profile in profiles {
+        info!(
+            profile = %profile.label,
+            aliases = ?profile.aliases,
+            refresh_cron = ?profile.refresh_cron,
+            "Profil runner configuré (cron en UTC)"
+        );
         if runtime.image_exists(&profile.image).await? {
             info!(profile = %profile.label, image = %profile.image, "Image runner présente localement");
         } else {

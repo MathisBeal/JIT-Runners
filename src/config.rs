@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     convert::Infallible,
     fmt, fs,
     net::SocketAddr,
@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use croner::Cron;
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -102,32 +103,55 @@ impl RunnerConfig {
         if self.runner_images.is_empty() {
             bail!("Définissez au moins un profil dans [profiles]");
         }
-        for (index, profile) in self.runner_images.iter().enumerate() {
-            if profile.label.is_empty()
-                || profile.label.chars().any(char::is_whitespace)
-                || profile.image.is_empty()
-                || profile.image.chars().any(char::is_whitespace)
-            {
-                bail!("Les noms de profil et les images doivent être non vides et sans espaces");
+        let mut names = std::collections::HashSet::new();
+        let mut images = HashMap::new();
+        for profile in &self.runner_images {
+            if profile.image.is_empty() || profile.image.chars().any(char::is_whitespace) {
+                bail!(
+                    "L'image du profil {} doit être non vide et sans espaces",
+                    profile.label
+                );
             }
-            if ["self-hosted", "linux"]
-                .iter()
-                .any(|label| profile.label.eq_ignore_ascii_case(label))
-            {
-                bail!("Label de profil réservé : {}", profile.label);
+            if let Some(previous) = images.insert(&profile.image, &profile.label) {
+                bail!(
+                    "L'image {} est utilisée par les profils {} et {} ; utilisez des alias pour partager un profil",
+                    profile.image,
+                    previous,
+                    profile.label
+                );
             }
-            if self.runner_images[..index]
-                .iter()
-                .any(|other| other.label.eq_ignore_ascii_case(&profile.label))
-            {
-                bail!("Label de profil dupliqué : {}", profile.label);
+            if profile.aliases.len() > 97 {
+                bail!(
+                    "Le profil {} dépasse la limite de 100 labels GitHub",
+                    profile.label
+                );
+            }
+            for name in profile.names() {
+                if name.is_empty() || name.chars().any(char::is_whitespace) {
+                    bail!("Les noms de profil et alias doivent être non vides et sans espaces");
+                }
+                if ["self-hosted", "linux"]
+                    .iter()
+                    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                {
+                    bail!("Label de profil ou alias réservé : {name}");
+                }
+                if !names.insert(name.to_ascii_lowercase()) {
+                    bail!("Label de profil ou alias dupliqué : {name}");
+                }
+            }
+            if let Some(expression) = &profile.refresh_cron {
+                parse_refresh_cron(expression)
+                    .with_context(|| format!("Cron invalide pour le profil {}", profile.label))?;
             }
         }
         Ok(self.runner_images.clone())
     }
 
     pub fn labels_for(&self, profile: &RunnerProfile) -> Vec<String> {
-        vec!["self-hosted".into(), "linux".into(), profile.label.clone()]
+        let mut labels = vec!["self-hosted".into(), "linux".into(), profile.label.clone()];
+        labels.extend(profile.aliases.iter().cloned());
+        labels
     }
 
     pub fn memory_bytes(&self) -> i64 {
@@ -139,16 +163,37 @@ impl RunnerConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunnerProfile {
     pub label: String,
     pub image: String,
+    pub aliases: Vec<String>,
+    pub refresh_cron: Option<String>,
+}
+
+impl RunnerProfile {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.label.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+}
+
+pub fn parse_refresh_cron(expression: &str) -> Result<Cron> {
+    if expression.split_whitespace().count() != 5 {
+        bail!("Utilisez cinq champs cron : minute heure jour mois jour-de-semaine");
+    }
+    let cron: Cron = expression.parse().context("Expression cron invalide")?;
+    cron.find_next_occurrence(&chrono::Utc::now(), false)
+        .context("Expression cron sans prochaine occurrence")?;
+    Ok(cron)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFile {
     image: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    refresh_cron: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +312,8 @@ impl Config {
             .map(|(label, profile)| RunnerProfile {
                 label,
                 image: profile.image,
+                aliases: profile.aliases,
+                refresh_cron: profile.refresh_cron,
             })
             .collect();
         runner.profiles()?;
@@ -357,5 +404,74 @@ image = "runner:rust"
         let invalid = VALID.replace("installation_id = 42", "installation_id = \"a-secret\"");
         let error = Config::parse(&invalid).err().unwrap().to_string();
         assert!(!error.contains("a-secret"));
+    }
+
+    #[test]
+    fn validates_aliases_and_cron_across_profiles() {
+        let valid = VALID.replace(
+            "image = \"runner:latest\"",
+            "image = \"runner:latest\"\naliases = [\"jit-prod\"]\nrefresh_cron = \"0 5 * * 1\"",
+        );
+        let cfg = Config::parse(&valid).unwrap();
+        let profile = cfg.app.runner.profiles().unwrap().remove(0);
+        assert_eq!(
+            cfg.app.runner.labels_for(&profile),
+            ["self-hosted", "linux", "jit", "jit-prod"]
+        );
+        for invalid in [
+            valid.replace("jit-prod", "JIT"),
+            valid.replace("jit-prod", "JIT-RUST"),
+            valid.replace("jit-prod", "LINUX"),
+            valid.replace("jit-prod", ""),
+            valid.replace("aliases = [\"jit-prod\"]", "aliases = [\"same\", \"SAME\"]"),
+            valid.replace(
+                "image = \"runner:rust\"",
+                "image = \"runner:rust\"\naliases = [\"JIT-PROD\"]",
+            ),
+            valid.replace("0 5 * * 1", "invalid"),
+            valid.replace("0 5 * * 1", "0 0 5 * * 1"),
+        ] {
+            assert!(Config::parse(&invalid).is_err());
+        }
+
+        let aliases = (0..98)
+            .map(|n| format!("\"alias-{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let too_many = VALID.replace(
+            "image = \"runner:latest\"",
+            &format!("image = \"runner:latest\"\naliases = [{aliases}]"),
+        );
+        assert!(Config::parse(&too_many).is_err());
+    }
+
+    #[test]
+    fn rejects_shared_image_references_but_accepts_distinct_tags() {
+        let shared = VALID.replace("runner:rust", "runner:latest");
+        let error = Config::parse(&shared).err().unwrap().to_string();
+        assert!(error.contains("runner:latest"));
+        assert!(error.contains("jit") && error.contains("jit-rust"));
+        assert!(error.contains("alias"));
+
+        let scheduled = shared.replace(
+            "image = \"runner:latest\"",
+            "image = \"runner:latest\"\nrefresh_cron = \"0 3 * * *\"",
+        );
+        assert!(Config::parse(&scheduled).is_err());
+
+        let distinct = VALID.replace("runner:rust", "runner:Latest");
+        assert!(Config::parse(&distinct).is_ok());
+    }
+
+    #[test]
+    fn cron_weekday_and_timezone_are_standard() {
+        use chrono::TimeZone;
+        let cron = parse_refresh_cron("0 5 * * 1").unwrap();
+        let tuesday = chrono::Utc.with_ymd_and_hms(2026, 12, 8, 6, 0, 0).unwrap();
+        let expected = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 5, 0, 0).unwrap();
+        assert_eq!(
+            cron.find_next_occurrence(&tuesday, false).unwrap(),
+            expected
+        );
     }
 }

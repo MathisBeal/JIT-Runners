@@ -95,7 +95,7 @@ impl WorkflowJobEvent {
             self.workflow_job
                 .labels
                 .iter()
-                .any(|label| label.eq_ignore_ascii_case(&profile.label))
+                .any(|label| profile.names().any(|name| label.eq_ignore_ascii_case(name)))
         });
         let profile = matches.next()?;
         if matches.next().is_some() {
@@ -185,6 +185,7 @@ mod tests {
         RunnerProfile {
             label: label.into(),
             image: image.into(),
+            ..Default::default()
         }
     }
 
@@ -301,6 +302,36 @@ mod tests {
         let body = job_payload("queued", &["jit", "jit-rust"]);
         assert_eq!(
             post(app, "workflow_job", &body, Some(sign(&body))).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn alias_selects_same_profile_and_distinct_profiles_remain_ambiguous() {
+        let mut default = profile("jit", "runner:default");
+        default.aliases.push("jit-prod".into());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let router = router(Arc::new(AppState {
+            webhook_secret: SECRET.parse().unwrap(),
+            profiles: vec![default.clone(), profile("jit-rust", "runner:rust")],
+            jobs: tx,
+        }));
+        let body = job_payload("queued", &["JIT-PROD"]);
+        assert_eq!(
+            post(router.clone(), "workflow_job", &body, Some(sign(&body))).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(rx.try_recv().unwrap().profile, default);
+        let body = job_payload("queued", &["jit", "JIT-PROD"]);
+        assert_eq!(
+            post(router.clone(), "workflow_job", &body, Some(sign(&body))).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(rx.try_recv().unwrap().profile, default);
+        let body = job_payload("queued", &["jit-prod", "jit-rust"]);
+        assert_eq!(
+            post(router, "workflow_job", &body, Some(sign(&body))).await,
             StatusCode::ACCEPTED
         );
         assert!(rx.try_recv().is_err());
