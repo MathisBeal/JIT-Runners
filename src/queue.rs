@@ -23,6 +23,16 @@ pub struct StoredJob {
     pub container_since: Option<i64>,
 }
 
+#[derive(Debug)]
+pub struct UncertainAttempt {
+    pub repo: String,
+    pub job_id: u64,
+    pub runner_name: String,
+    pub runner_id: Option<u64>,
+    pub archived_at: i64,
+    pub last_checked: Option<i64>,
+}
+
 pub struct JobStore {
     connection: Mutex<Connection>,
     _lock: Option<File>,
@@ -129,8 +139,32 @@ impl JobStore {
                  repo TEXT NOT NULL,
                  runner_id TEXT NOT NULL,
                  PRIMARY KEY (repo, runner_id)
+             );
+             CREATE TABLE IF NOT EXISTS health_probe (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 counter INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS uncertain_attempts (
+                 repo TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 runner_name TEXT NOT NULL,
+                 runner_id TEXT,
+                 archived_at INTEGER NOT NULL,
+                 last_checked INTEGER,
+                 PRIMARY KEY (repo, runner_name)
              );",
         )?;
+        let last_checked_column: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('uncertain_attempts') WHERE name = 'last_checked')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !last_checked_column {
+            connection.execute(
+                "ALTER TABLE uncertain_attempts ADD COLUMN last_checked INTEGER",
+                [],
+            )?;
+        }
         let provisioning_column: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'provisioning_since')",
             [],
@@ -168,6 +202,16 @@ impl JobStore {
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
         Self::initialize(Connection::open_in_memory()?, None)
+    }
+
+    pub fn check_writable(&self) -> Result<()> {
+        let connection = self.connection.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        connection.execute(
+            "INSERT INTO health_probe (id, counter) VALUES (1, 1)
+             ON CONFLICT(id) DO UPDATE SET counter = (counter + 1) % 1000000",
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn enqueue(&self, job: &QueuedJob) -> Result<bool> {
@@ -223,6 +267,77 @@ impl JobStore {
             params![repo, job_id.to_string(), since],
         )?;
         anyhow::ensure!(count == 1, "Job absent de la base");
+        Ok(())
+    }
+
+    pub fn archive_uncertain(&self, job: &StoredJob) -> Result<()> {
+        let mut connection = self.connection.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let transaction = connection.transaction()?;
+        let inserted = transaction.execute(
+            "INSERT INTO uncertain_attempts (repo, job_id, runner_name, runner_id, archived_at)
+             SELECT repo, job_id, runner_name, runner_id, ?4 FROM jobs
+             WHERE repo = ?1 AND job_id = ?2 AND runner_name = ?3",
+            params![
+                job.repo,
+                job.job_id.to_string(),
+                job.runner_name,
+                chrono::Utc::now().timestamp()
+            ],
+        )?;
+        anyhow::ensure!(inserted == 1, "Tentative incertaine absente de la base");
+        let name = format!("jit-{}-{}", job.job_id, Uuid::new_v4().simple());
+        transaction.execute(
+            "UPDATE jobs SET runner_name = ?3, runner_id = NULL, provisioning_since = NULL,
+             container_since = NULL WHERE repo = ?1 AND job_id = ?2",
+            params![job.repo, job.job_id.to_string(), name],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn uncertain_attempts(&self) -> Result<Vec<UncertainAttempt>> {
+        let connection = self.connection.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut stmt = connection.prepare(
+            "SELECT repo, job_id, runner_name, runner_id, archived_at, last_checked FROM uncertain_attempts",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let parse = |value: String, column| {
+                value.parse::<u64>().map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        column,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            };
+            let runner_id: Option<String> = row.get(3)?;
+            Ok(UncertainAttempt {
+                repo: row.get(0)?,
+                job_id: parse(row.get(1)?, 1)?,
+                runner_name: row.get(2)?,
+                runner_id: runner_id.map(|value| parse(value, 3)).transpose()?,
+                archived_at: row.get(4)?,
+                last_checked: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn clear_uncertain(&self, repo: &str, runner_name: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        connection.execute(
+            "DELETE FROM uncertain_attempts WHERE repo = ?1 AND runner_name = ?2",
+            params![repo, runner_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn checked_uncertain(&self, repo: &str, runner_name: &str, timestamp: i64) -> Result<()> {
+        let connection = self.connection.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        connection.execute(
+            "UPDATE uncertain_attempts SET last_checked = ?3 WHERE repo = ?1 AND runner_name = ?2",
+            params![repo, runner_name, timestamp],
+        )?;
         Ok(())
     }
 
@@ -367,6 +482,20 @@ mod tests {
         fs::write(&path, b"not a sqlite database").unwrap();
         assert!(JobStore::verify_path(&path).is_err());
         assert!(JobStore::verify_path(&dir.path().join("missing/jobs.sqlite3")).is_err());
+    }
+
+    #[test]
+    fn write_probe_detects_read_only_database() {
+        let connection = Connection::open_in_memory().unwrap();
+        let store = JobStore::initialize(connection, None).unwrap();
+        store.check_writable().unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        assert!(store.check_writable().is_err());
     }
 
     #[test]

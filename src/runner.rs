@@ -26,6 +26,8 @@ const IMAGE_LABEL: &str = "io.github.gh-jit-orchestrator.image";
 const EXCLUSIVE_LABEL: &str = "io.github.gh-jit-orchestrator.exclusive";
 const RUNNER_ID_LABEL: &str = "io.github.gh-jit-orchestrator.runner-id";
 const DEADLINE_LABEL: &str = "io.github.gh-jit-orchestrator.deadline";
+const ATTEMPT_LABEL: &str = "io.github.gh-jit-orchestrator.attempt";
+const UNCERTAIN_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 /// Job GitHub Actions en attente d'un runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,14 +640,21 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
 
     async fn maintain_store(self: Arc<Self>, store: Arc<JobStore>) {
         let mut cleanup = tokio::time::interval(Duration::from_secs(10));
+        let mut uncertain = tokio::time::interval(Duration::from_secs(5 * 60));
         let mut purge = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
         cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        uncertain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         purge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cleanup.tick() => {
                     if let Err(e) = self.cleanup_recovered(&store).await {
                         warn!("Nettoyage des runners repris différé : {e:#}");
+                    }
+                }
+                _ = uncertain.tick() => {
+                    if let Err(e) = self.cleanup_uncertain(&store).await {
+                        warn!("Recherche des créations incertaines différée : {e:#}");
                     }
                 }
                 _ = purge.tick() => {
@@ -657,6 +666,85 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
                 }
             }
         }
+    }
+
+    async fn cleanup_uncertain(self: &Arc<Self>, store: &JobStore) -> Result<()> {
+        let attempts = store.uncertain_attempts()?;
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let containers = self.runtime.list_containers(MANAGED_LABEL).await?;
+        for attempt in attempts {
+            let now = Utc::now().timestamp();
+            let age = now.saturating_sub(attempt.archived_at);
+            let interval = if age < 60 * 60 {
+                5 * 60
+            } else if age < 24 * 60 * 60 {
+                60 * 60
+            } else {
+                24 * 60 * 60
+            };
+            if attempt
+                .last_checked
+                .is_some_and(|last| now.saturating_sub(last) < interval)
+            {
+                continue;
+            }
+            let matching_container = containers.iter().any(|container| {
+                container.labels.get(REPO_LABEL) == Some(&attempt.repo)
+                    && container.labels.get(JOB_ID_LABEL) == Some(&attempt.job_id.to_string())
+                    && (container.labels.get(ATTEMPT_LABEL) == Some(&attempt.runner_name)
+                        || attempt.runner_id.is_some_and(|id| {
+                            container.labels.get(RUNNER_ID_LABEL) == Some(&id.to_string())
+                        }))
+            });
+            if matching_container {
+                warn!(repo = %attempt.repo, job_id = attempt.job_id, runner = %attempt.runner_name,
+                    "Conteneur d'une tentative incertaine retrouvé ; reprise de sa supervision");
+                drop(self.recover_containers_with_store(Some(store)).await?);
+                store.checked_uncertain(&attempt.repo, &attempt.runner_name, now)?;
+                continue;
+            }
+            let runner = match self
+                .registry
+                .find_runner(&attempt.repo, &attempt.runner_name)
+                .await
+            {
+                Ok(runner) => runner,
+                Err(e) => {
+                    warn!(repo = %attempt.repo, runner = %attempt.runner_name,
+                        "Recherche d'une tentative incertaine échouée : {e:#}");
+                    continue;
+                }
+            };
+            match runner {
+                Some(runner) if runner.available => {
+                    warn!(repo = %attempt.repo, job_id = attempt.job_id, runner_id = runner.id,
+                        "Runner d'une tentative incertaine retrouvé ; désenregistrement");
+                    if let Err(e) = self.registry.delete_runner(&attempt.repo, runner.id).await {
+                        warn!(repo = %attempt.repo, runner_id = runner.id,
+                            "Désenregistrement différé : {e:#}");
+                        continue;
+                    }
+                }
+                Some(runner) => {
+                    warn!(repo = %attempt.repo, job_id = attempt.job_id, runner_id = runner.id,
+                    "Runner d'une tentative incertaine actif ; nettoyage différé")
+                }
+                None if age >= UNCERTAIN_RETENTION_SECONDS => {
+                    warn!(repo = %attempt.repo, job_id = attempt.job_id, runner = %attempt.runner_name,
+                        "Fin de surveillance d'une tentative incertaine après 30 jours");
+                    if let Err(e) = store.clear_uncertain(&attempt.repo, &attempt.runner_name) {
+                        warn!(repo = %attempt.repo, runner = %attempt.runner_name,
+                            "Purge d'une tentative incertaine échouée : {e:#}");
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            store.checked_uncertain(&attempt.repo, &attempt.runner_name, now)?;
+        }
+        Ok(())
     }
 
     async fn cleanup_recovered(&self, store: &JobStore) -> Result<()> {
@@ -742,7 +830,9 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             if Utc::now().timestamp().saturating_sub(since) < 120 {
                 return Ok(false);
             }
-            store.set_container_since(repo, job_id, None)?;
+            warn!(runner = %entry.runner_name, "Création Docker incertaine archivée avant nouvelle tentative");
+            store.archive_uncertain(&entry)?;
+            return Ok(entry.finished);
         }
         if let Some(runner_id) = entry.runner_id {
             self.registry.delete_runner(repo, runner_id).await?;
@@ -758,7 +848,9 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             } else if Utc::now().timestamp().saturating_sub(since) < 120 {
                 return Ok(false);
             }
-            store.set_provisioning(repo, job_id, None)?;
+            warn!(runner = %entry.runner_name, "Création JIT incertaine archivée avant nouvelle tentative");
+            store.archive_uncertain(&entry)?;
+            return Ok(entry.finished);
         }
         if entry.finished {
             return Ok(true);
@@ -893,6 +985,8 @@ impl<C: ContainerRuntime, R: RunnerRegistry> RunnerManager<C, R> {
             deadline.timestamp(),
         );
         spec.name = format!("gh-{runner_name}");
+        spec.labels
+            .insert(ATTEMPT_LABEL.into(), runner_name.to_owned());
         store.set_container_since(&job.repo, job.job_id, Some(Utc::now().timestamp()))?;
         let id = match self.runtime.create_and_start(&spec).await {
             Ok(id) => id,
@@ -1241,6 +1335,7 @@ mod tests {
         existing: Mutex<VecDeque<Option<RegisteredRunner>>>,
         statuses: Mutex<VecDeque<JobStatus>>,
         job_labels: Mutex<HashMap<u64, Vec<String>>>,
+        queries: Mutex<Vec<String>>,
     }
 
     impl MockRegistry {
@@ -1273,7 +1368,8 @@ mod tests {
                     .unwrap_or_else(|| vec!["jit".into()]),
             })
         }
-        async fn find_runner(&self, _repo: &str, _name: &str) -> Result<Option<RegisteredRunner>> {
+        async fn find_runner(&self, _repo: &str, name: &str) -> Result<Option<RegisteredRunner>> {
+            self.queries.lock().unwrap().push(name.into());
             Ok(self.existing.lock().unwrap().pop_front().flatten())
         }
         async fn generate_jit_config(
@@ -1385,6 +1481,12 @@ mod tests {
             .set_provisioning("octo/repo", 42, Some(Utc::now().timestamp() - 121))
             .unwrap();
 
+        assert!(
+            !mgr.process_stored_job_once(&store, "octo/repo", 42)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.uncertain_attempts().unwrap().len(), 1);
         let task = {
             let mgr = mgr.clone();
             let store = store.clone();
@@ -1521,6 +1623,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+        assert_eq!(store.uncertain_attempts().unwrap().len(), 1);
         assert!(store.pending().unwrap().is_empty());
     }
 
@@ -1550,8 +1653,120 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(store.uncertain_attempts().unwrap()[0].runner_id, Some(7));
+        registry
+            .existing
+            .lock()
+            .unwrap()
+            .push_back(Some(RegisteredRunner {
+                id: 7,
+                available: true,
+            }));
+        mgr.cleanup_uncertain(&store).await.unwrap();
         assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
     }
+
+    #[tokio::test]
+    async fn late_jit_runner_is_cleaned_without_touching_the_new_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.sqlite3");
+        let store = JobStore::open(&path).unwrap();
+        store.enqueue(&job(42)).unwrap();
+        let old = store.get("octo/repo", 42).unwrap().unwrap();
+        store.archive_uncertain(&old).unwrap();
+        let new = store.get("octo/repo", 42).unwrap().unwrap();
+        assert_ne!(old.runner_name, new.runner_name);
+        store.set_runner_id("octo/repo", 42, Some(99)).unwrap();
+        drop(store);
+
+        let store = JobStore::open(&path).unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![]);
+        let mgr = manager(&runtime, &registry, 1);
+        mgr.cleanup_uncertain(&store).await.unwrap();
+        mgr.cleanup_uncertain(&store).await.unwrap();
+        assert_eq!(registry.queries.lock().unwrap().len(), 1);
+        store
+            .checked_uncertain("octo/repo", &old.runner_name, Utc::now().timestamp() - 301)
+            .unwrap();
+        registry
+            .existing
+            .lock()
+            .unwrap()
+            .push_back(Some(RegisteredRunner {
+                id: 7,
+                available: true,
+            }));
+        mgr.cleanup_uncertain(&store).await.unwrap();
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+        assert_eq!(
+            registry.queries.lock().unwrap().as_slice(),
+            [old.runner_name.clone(), old.runner_name]
+        );
+        assert_eq!(
+            store.get("octo/repo", 42).unwrap().unwrap().runner_id,
+            Some(99)
+        );
+        assert_eq!(store.uncertain_attempts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_container_is_recovered_before_its_runner_is_deleted() {
+        let store = JobStore::memory().unwrap();
+        store.enqueue(&job(42)).unwrap();
+        store.set_runner_id("octo/repo", 42, Some(7)).unwrap();
+        let old = store.get("octo/repo", 42).unwrap().unwrap();
+        store.archive_uncertain(&old).unwrap();
+        let runtime = Arc::new(MockRuntime {
+            existing: vec![ContainerInfo {
+                id: "late-container".into(),
+                labels: HashMap::from([
+                    (JOB_ID_LABEL.into(), "42".into()),
+                    (REPO_LABEL.into(), "octo/repo".into()),
+                    (RUNNER_ID_LABEL.into(), "7".into()),
+                ]),
+                image: Some("runner:test".into()),
+                image_id: Some("runner:test".into()),
+                running: false,
+            }],
+            ..Default::default()
+        });
+        let registry = MockRegistry::with(vec![]);
+        manager(&runtime, &registry, 1)
+            .cleanup_uncertain(&store)
+            .await
+            .unwrap();
+        assert_eq!(runtime.removed(), ["late-container"]);
+        assert_eq!(registry.deleted(), [("octo/repo".to_owned(), 7)]);
+        assert!(registry.queries.lock().unwrap().is_empty());
+        assert_eq!(store.uncertain_attempts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_active_runner_is_not_removed() {
+        let store = JobStore::memory().unwrap();
+        store.enqueue(&job(42)).unwrap();
+        store
+            .archive_uncertain(&store.get("octo/repo", 42).unwrap().unwrap())
+            .unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        let registry = MockRegistry::with(vec![]);
+        registry
+            .existing
+            .lock()
+            .unwrap()
+            .push_back(Some(RegisteredRunner {
+                id: 7,
+                available: false,
+            }));
+        manager(&runtime, &registry, 1)
+            .cleanup_uncertain(&store)
+            .await
+            .unwrap();
+        assert!(registry.deleted().is_empty());
+        assert_eq!(store.uncertain_attempts().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn runs_job_to_completion_and_removes_container() {
         let runtime = Arc::new(MockRuntime::default());

@@ -4,6 +4,8 @@
     ".": {
       "release-type": "rust",
       "package-name": "gh-jit-orchestrator",
+      "draft": true,
+      "force-tag-creation": true,
       "include-component-in-tag": false,
       "bump-minor-pre-major": true,
       "changelog-path": "CHANGELOG.md",

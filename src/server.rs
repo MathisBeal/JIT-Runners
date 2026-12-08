@@ -45,21 +45,48 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     let dispatcher =
         tokio::spawn(Arc::clone(&runners).dispatch_persistent(jobs_rx, Arc::clone(&store)));
 
+    let reconcile_interval = std::time::Duration::from_secs(cfg.reconcile_minutes * 60);
+    let health = Arc::new(webhook::HealthState::new(reconcile_interval));
+    let health_store = Arc::clone(&store);
+    let sqlite_health = Arc::clone(&health);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let store = Arc::clone(&health_store);
+            let result = tokio::task::spawn_blocking(move || store.check_writable()).await;
+            match result {
+                Ok(Ok(())) => sqlite_health.record_sqlite(true),
+                Ok(Err(e)) => {
+                    error!("Vérification d'écriture SQLite échouée : {e:#}");
+                    sqlite_health.record_sqlite(false);
+                }
+                Err(e) => {
+                    error!("Tâche de vérification SQLite arrêtée : {e}");
+                    sqlite_health.record_sqlite(false);
+                }
+            }
+        }
+    });
+
     let reconcile_store = Arc::clone(&store);
     let reconcile_profiles = profiles.clone();
     let reconcile_tx = jobs_tx.clone();
-    let reconcile_interval = std::time::Duration::from_secs(cfg.reconcile_minutes * 60);
+    let reconcile_health = Arc::clone(&health);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(reconcile_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            let mut healthy = true;
             match github.repositories().await {
                 Ok(repos) => {
                     for repo in repos {
                         let jobs = match github.queued_jobs(&repo).await {
                             Ok(jobs) => jobs,
                             Err(e) => {
+                                healthy = false;
                                 error!(
                                     repo,
                                     "Réconciliation échouée, nouvelle tentative à la prochaine occurrence : {e:#}"
@@ -81,21 +108,27 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
                                     info!(job_id = job.job_id, repo = %job.repo, "Job retrouvé via GitHub");
                                     if reconcile_tx.send(job).is_err() {
                                         error!("Dispatcher indisponible pendant la réconciliation");
+                                        reconcile_health.record_github(false);
                                         return;
                                     }
                                 }
                                 Ok(false) => {}
                                 Err(e) => {
+                                    healthy = false;
                                     error!("Enregistrement du job retrouvé impossible : {e:#}")
                                 }
                             }
                         }
                     }
                 }
-                Err(e) => error!(
-                    "Liste des dépôts GitHub inaccessible, nouvelle tentative à la prochaine occurrence : {e:#}"
-                ),
+                Err(e) => {
+                    healthy = false;
+                    error!(
+                        "Liste des dépôts GitHub inaccessible, nouvelle tentative à la prochaine occurrence : {e:#}"
+                    );
+                }
             }
+            reconcile_health.record_github(healthy);
         }
     });
 
@@ -104,6 +137,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         profiles,
         jobs: jobs_tx,
         store,
+        health,
     });
 
     let listener = TcpListener::bind(cfg.bind_addr)

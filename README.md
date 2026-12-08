@@ -29,7 +29,19 @@ Le nombre de runners simultanés est limité, les jobs excédentaires sont mis e
 Endpoints HTTP :
 
 - `POST /webhook` : réception des webhooks GitHub ;
-- `GET /healthz` : sonde de santé.
+- `GET /healthz` : sonde de vie HTTP ;
+- `GET /readyz` : état de SQLite, du dispatcher et de la dernière réconciliation GitHub.
+
+`/readyz` répond en JSON avec `status`, `sqlite`, `dispatcher` et `github_reconciliation`.
+Chaque composant vaut `ok`, `error`, `unknown` ou `stale` (état trop ancien). La réponse est
+`200` seulement si tous les composants sont `ok`, sinon `503`. Au démarrage, les vérifications
+peuvent encore être `unknown`. SQLite est testé en écriture toutes les 30 secondes ; l'état GitHub
+reflète la dernière réconciliation complète, sans requête GitHub supplémentaire par sonde.
+Une réconciliation dont l'état dépasse deux intervalles configurés plus une minute est considérée
+comme périmée ; une réconciliation très longue peut donc temporairement dégrader la sonde.
+Ces endpoints ne sont pas authentifiés : ne les exposez qu'à votre supervision de confiance.
+Une sonde dégradée ne bloque pas la réception des webhooks et ne doit pas à elle seule provoquer
+un redémarrage en boucle pendant une panne GitHub.
 
 ## Prérequis
 
@@ -120,8 +132,15 @@ Une seule instance peut utiliser la même base. Les entrées terminées sont con
 30 jours pour la déduplication, puis purgées si aucun nettoyage n'est en attente. La base doit être
 surveillée et sauvegardée avec les autres données du service.
 Si une réponse de création GitHub ou Docker est perdue, le service recherche l'objet créé avant
-de réessayer et attend au moins 120 secondes avant de conclure à son absence. Ce délai réduit
-les doublons, mais ne peut pas les exclure si une opération distante apparaît plus tard.
+de réessayer et attend au moins 120 secondes avant de conclure à son absence. L'ancienne tentative
+est conservée dans SQLite et la suivante reçoit un nouveau nom. Le service recherche les anciens
+runners et conteneurs toutes les cinq minutes pendant une heure, puis toutes les heures pendant
+une journée, puis chaque jour. Il désenregistre les runners hors ligne et reprend la supervision
+des conteneurs retrouvés, sans supprimer un runner actif. La surveillance dure au moins
+30 jours et se poursuit si un objet est encore présent ou si GitHub est inaccessible ; après une
+dernière vérification sans objet, l'historique expire. Des avertissements apparaissent dans les logs.
+Cela réduit les risques sans garantir l'absence de doublons, notamment si un objet apparaît après
+l'expiration de cette surveillance ou entre deux vérifications.
 
 ## Utilisation
 
@@ -361,8 +380,13 @@ Les releases sont entièrement automatisées par [release-please](https://github
    En cas de *squash merge*, c'est le titre de la PR qui compte.
 2. release-please maintient une PR « chore(main): release x.y.z » qui met à jour
    [`CHANGELOG.md`](CHANGELOG.md), la version de `Cargo.toml` et `Cargo.lock`.
-3. Au merge de cette PR, il crée le tag `vx.y.z` et la release GitHub ; le workflow compile alors
-   le binaire et y attache l'archive `.tar.gz` et sa somme SHA-256.
+3. Au merge de cette PR, il crée le tag `vx.y.z` et une release GitHub **brouillon**.
+   Le workflow compile ce tag, attache l'archive `.tar.gz` et sa somme SHA-256, puis publie
+   automatiquement la release si toutes les étapes réussissent.
+
+Si une étape échoue, la release reste en brouillon. Relancez le job `build` depuis le workflow
+en échec ; si nécessaire, lancez manuellement le workflow **Release** depuis `main` avec le tag
+du brouillon dans le champ `tag`. La reprise refuse de modifier une release déjà publiée.
 
 Configuration du dépôt GitHub requise :
 

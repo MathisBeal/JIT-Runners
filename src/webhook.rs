@@ -1,14 +1,17 @@
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
-    Router,
+    Json, Router,
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use hmac::{Hmac, KeyInit, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
@@ -27,12 +30,92 @@ pub struct AppState {
     pub profiles: Vec<RunnerProfile>,
     pub jobs: mpsc::UnboundedSender<QueuedJob>,
     pub store: Arc<JobStore>,
+    pub health: Arc<HealthState>,
+}
+
+#[derive(Default)]
+struct Checks {
+    sqlite: Option<(bool, Instant)>,
+    github: Option<(bool, Instant)>,
+}
+
+pub struct HealthState {
+    checks: Mutex<Checks>,
+    github_max_age: Duration,
+}
+
+impl HealthState {
+    pub fn new(reconcile_interval: Duration) -> Self {
+        Self {
+            checks: Mutex::new(Checks::default()),
+            github_max_age: reconcile_interval
+                .saturating_mul(2)
+                .saturating_add(Duration::from_secs(60)),
+        }
+    }
+
+    pub fn record_sqlite(&self, healthy: bool) {
+        self.checks.lock().expect("état de santé verrouillé").sqlite =
+            Some((healthy, Instant::now()));
+    }
+
+    pub fn record_github(&self, healthy: bool) {
+        self.checks.lock().expect("état de santé verrouillé").github =
+            Some((healthy, Instant::now()));
+    }
+}
+
+#[derive(Serialize)]
+struct Readiness {
+    status: &'static str,
+    sqlite: &'static str,
+    dispatcher: &'static str,
+    github_reconciliation: &'static str,
+}
+
+fn check_status(check: Option<(bool, Instant)>, max_age: Duration) -> &'static str {
+    match check {
+        None => "unknown",
+        Some((_, time)) if time.elapsed() > max_age => "stale",
+        Some((true, _)) => "ok",
+        Some((false, _)) => "error",
+    }
+}
+
+async fn readiness(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Readiness>) {
+    let checks = state
+        .health
+        .checks
+        .lock()
+        .expect("état de santé verrouillé");
+    let sqlite = check_status(checks.sqlite, Duration::from_secs(90));
+    let github = check_status(checks.github, state.health.github_max_age);
+    let dispatcher = if state.jobs.is_closed() {
+        "error"
+    } else {
+        "ok"
+    };
+    let healthy = sqlite == "ok" && github == "ok" && dispatcher == "ok";
+    (
+        if healthy {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(Readiness {
+            status: if healthy { "ok" } else { "degraded" },
+            sqlite,
+            dispatcher,
+            github_reconciliation: github,
+        }),
+    )
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/webhook", post(webhook))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readiness))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -255,6 +338,7 @@ mod tests {
             ],
             jobs: tx,
             store: Arc::new(JobStore::memory().unwrap()),
+            health: Arc::new(HealthState::new(Duration::from_secs(300))),
         };
         (router(Arc::new(state)), rx)
     }
@@ -278,6 +362,82 @@ mod tests {
             "repository": { "full_name": "octo/repo" }
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_components_without_blocking_webhooks() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let health = Arc::new(HealthState::new(Duration::from_secs(300)));
+        let router = router(Arc::new(AppState {
+            webhook_secret: SECRET.parse().unwrap(),
+            profiles: vec![profile("jit", "runner:default")],
+            jobs: tx,
+            store: Arc::new(JobStore::memory().unwrap()),
+            health: Arc::clone(&health),
+        }));
+        let request = || Request::get("/readyz").body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        health.record_sqlite(true);
+        health.record_github(true);
+        let response = router.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        health.record_sqlite(false);
+        let response = router.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["sqlite"], "error");
+        health.record_sqlite(true);
+        health.record_github(false);
+        let response = router.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["github_reconciliation"], "error");
+        assert_eq!(body["sqlite"], "ok");
+        let live = router
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        let payload = job_payload("queued", &["jit"]);
+        assert_eq!(
+            post(
+                router.clone(),
+                "workflow_job",
+                &payload,
+                Some(sign(&payload))
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        drop(rx);
+        health.record_github(true);
+        let response = router.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["dispatcher"], "error");
+    }
+
+    #[test]
+    fn readiness_checks_become_stale() {
+        let old = Instant::now() - Duration::from_secs(91);
+        assert_eq!(
+            check_status(Some((true, old)), Duration::from_secs(90)),
+            "stale"
+        );
+        assert_eq!(check_status(None, Duration::from_secs(90)), "unknown");
     }
 
     #[test]
@@ -379,6 +539,7 @@ mod tests {
             profiles: vec![default.clone(), profile("jit-rust", "runner:rust")],
             jobs: tx,
             store: Arc::new(JobStore::memory().unwrap()),
+            health: Arc::new(HealthState::new(Duration::from_secs(300))),
         }));
         let body = job_payload("queued", &["JIT-PROD"]);
         assert_eq!(
